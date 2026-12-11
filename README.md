@@ -137,23 +137,31 @@ src/vendor/       third-party code, copied as published: lit-html 3.3.3, marked 
                   Prism 1.30.0 (with the languages Bob uses), uFuzzy 1.0.19 (search), jsonrepair 3.15.0
 ai-helper/        the native messaging host that runs Bob Shell, and its installer
 scripts/package.sh  builds dist/dev-dashboard.zip
+scripts/setup-publishing.sh  one-time Google Cloud setup for the publish workflow
 ```
 
 Data flows one way: the background worker syncs GitHub into `chrome.storage.local`; the page loads storage into `state` and re-renders whenever it changes. Views are lit-html templates, so a re-render only touches what changed (focus, typed text, scroll and open sections stay put) and every value is escaped. Anything a view shows lives in `state` or its module, never in the DOM alone: change the state, then render. Clicks are routed by `data-action` attributes to the `…Actions` object of the part that owns them.
 
 ## Releasing
 
-In GitHub, open **Actions → chrome-web-store-publish → Run workflow**, pick
-`patch`, `minor` or `major`, and run it. The workflow bumps `version` in
-`manifest.json`, uploads the zip to the Chrome Web Store and submits it for
-review. Once the upload works, it pushes a `Release x.y.z` commit and a
-`vx.y.z` tag, and makes a GitHub release with `dev-dashboard.zip` attached. If the
-upload fails (for example while the last version is still in review),
-nothing is pushed.
+In GitHub, open **Actions → chrome-web-store-publish → Run workflow** on `main`,
+pick `patch`, `minor` or `major`, and run it. The workflow takes the next
+version after the newest `v*` tag, uploads the zip to the Chrome Web Store and
+submits it for review. Once the store takes it, it tags a `Release x.y.z`
+commit `vx.y.z` and makes a GitHub release with `dev-dashboard.zip` attached.
+`main` only takes pull requests, so that commit stays off `main` and `version`
+in `manifest.json` keeps its value. If the upload fails (for example while the
+last version is still in review), nothing is tagged.
 
-From the terminal: `gh workflow run chrome-web-store-publish -f bump=patch`.
+From the terminal: `gh workflow run chrome-web-store-publish --ref main -f bump=patch`.
 
-Pushing a `v*` tag yourself also publishes, without bumping, so bump
-`version` first (for example to `2.0.2`).
+Pushing a `v*` tag yourself also publishes, without bumping, so set `version`
+to match the tag first.
+
+The workflow signs in to Google with no stored secret, so there's nothing to
+renew. Workload Identity Federation lets it act as a service account, and only
+from this repository's `main` and `v*` tags. `scripts/setup-publishing.sh` sets
+that up in Google Cloud. The service account is listed in the Chrome Web Store
+Developer Dashboard under **Account**.
 
 Don't change `key` in `manifest.json`: it pins the extension ID, which keeps everyone's settings across updates and lets the Bob helper recognize the extension.
