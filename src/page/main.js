@@ -113,7 +113,10 @@ function onStorage(changes) {
     const theme = state.settings.theme;
     state.settings = normalizeSettings(value("settings", {}));
     if (state.settings.theme !== theme) applyTheme();
-    if ($("#settings").open) renderSettings();
+    // Not while a text field in Settings has focus: a meeting's title, say, is only saved on change, and
+    // re-rendering would put the saved value back under the typing.
+    const typing = document.activeElement?.matches?.('#settings input:not([type="checkbox"]), #settings textarea');
+    if ($("#settings").open && !typing) renderSettings();
   }
   if (changes.cache) state.cache = currentCache(value("cache", null));
   if (changes.status) state.status = value("status", {});

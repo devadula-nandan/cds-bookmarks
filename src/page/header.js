@@ -7,7 +7,7 @@ import { greeting, summary } from "../insights.js";
 import { EVENT_TYPES } from "../sync.js";
 import { icon } from "./icons.js";
 import { html, nothing, render, repeat } from "./lit.js";
-import { $, activityList, agoText, aiOn, connected, data, dayLabel, go, hosts, iconChip, logo, mainTone, shownRepos, state, timeEl, toast, unread, visibleTasks, vscodeUrl } from "./ui.js";
+import { $, activityList, agoText, aiOn, connected, data, dayLabel, go, hosts, iconChip, logo, mainTone, repoInfo, shownRepos, state, timeEl, toast, unread, visibleTasks, vscodeUrl } from "./ui.js";
 
 export function renderMasthead() {
   const now = new Date();
@@ -117,7 +117,7 @@ export const prettyLabel = (label) => {
 const STATUS = { error: "failing", warning: "running", success: "passing" };
 
 function repoMenu(repo) {
-  const health = data()?.repos?.[repo.slug];
+  const health = repoInfo(repo.host, repo.slug);
   const main = health?.main;
   const tone = mainTone(main);
   const code = vscodeUrl(repo.clone);
@@ -145,7 +145,7 @@ export function renderRepos() {
       list,
       (r) => r.id,
       (r) => {
-        const tone = mainTone(data()?.repos?.[r.slug]?.main);
+        const tone = mainTone(repoInfo(r.host, r.slug)?.main);
         const dot = tone === "error" || tone === "warning" ? html`<span class="dot dot--${tone}" data-tooltip="main ${tone === "error" ? "is failing" : "checks running"}"></span>` : nothing;
         return html`<button class="repo" popovertarget="menu-${r.id}" style="anchor-name: --repo-${r.id}"><span class="repo__logo">${logo(r.logo)}</span><span>${r.short}</span>${dot}${icon("chevronDown", 14)}</button>`;
       }

@@ -164,6 +164,10 @@ async function huntCheckout({ path: p, slug, host = "github.com" }) {
     const head = await gitStrict(dir, ["rev-parse", "FETCH_HEAD"]);
     const target = path.join(os.homedir(), ".dev-dashboard", "hunts", String(slug).replace("/", "__"));
     if (fs.existsSync(path.join(target, ".git"))) {
+      // A follow-up may have drafted a fix here: stash it (the clone's `git stash list` has it) rather than lose it.
+      if (await git(target, ["status", "--porcelain"])) {
+        await gitStrict(target, ["stash", "push", "--include-untracked", "--message", `Dev Dashboard: changes from a bug hunt follow-up, before the hunt of ${head.slice(0, 7)}`]);
+      }
       await gitStrict(target, ["checkout", "--quiet", "--force", "--detach", head], 300000);
     } else {
       fs.rmSync(target, { recursive: true, force: true });

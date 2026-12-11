@@ -70,7 +70,7 @@ const PR_FIELDS = `
   ${ACTOR}
   labels(first: 10) { nodes { name } }
   commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
-  latestReviews(first: 10) { nodes { state ${ACTOR} } }`;
+  latestReviews: latestOpinionatedReviews(first: 10) { nodes { state ${ACTOR} } }`;
 
 /** When a PR was marked ready for review. Timelines are slow to fetch, so only the lists that need it ask. */
 const READY = "readyEvents: timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT], last: 1) { nodes { ... on ReadyForReviewEvent { createdAt } } }";
@@ -99,13 +99,13 @@ const OPEN_REQUESTS = "reviewRequests(first: 30) { nodes { requestedReviewer { .
 const FIRST_REVIEWS = `firstReviews: reviews(first: 10) { nodes { submittedAt ${ACTOR} } }`;
 
 /** Every check on a commit, so CI can be judged from the newest run of each (see ciState). */
-const CONTEXTS = `contexts(first: 100) { nodes {
+const CONTEXTS = `contexts(first: 100) { pageInfo { hasNextPage } nodes {
   __typename
   ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { createdAt app { slug } workflowRun { databaseId workflow { databaseId } } } }
   ... on StatusContext { context state targetUrl createdAt }
 } }`;
 
-const CHECKS = `checks: commits(last: 1) { nodes { commit { statusCheckRollup { ${CONTEXTS} } } } }`;
+const CHECKS = `checks: commits(last: 1) { nodes { commit { statusCheckRollup { state ${CONTEXTS} } } } }`;
 
 /** Whether I may turn on auto-merge, for Ready to merge. Slow (50 PRs take over 10 seconds), so only my own PRs ask. */
 const CAN_AUTO_MERGE = "viewerCanEnableAutoMerge";
@@ -133,7 +133,7 @@ const SEARCHES = {
   eyes: [30, FOLLOW_FIELDS],
   reviewedOpen: [30, "", MY_REVIEW],
   // The rest are only for the tabs, which follow GitHub's own views.
-  teamReviews: [30, "", READY + REQUESTS],
+  teamReviews: [30, "", READY + REQUESTS + OPEN_REQUESTS],
   created: [30],
   mentioning: [30],
 };
@@ -193,9 +193,11 @@ function result(n) {
  * failure on a green PR, sometimes under a job name the new run doesn't use, such as "avt-runner" before its
  * matrix expanded. Only GitHub Actions counts: on Carbon, the Netlify previews and the Mend scan fail often
  * without blocking a merge. A repo with no Actions checks falls back to all of them.
- * Returns `{ state, failing: [{ name, url, runId }] }`, or null when there's nothing to go on.
+ * Takes a commit's statusCheckRollup. Returns `{ state, failing: [{ name, url, runId }] }`, or null when there's
+ * nothing to go on.
  */
-function ciState(nodes = []) {
+function ciState(rollup) {
+  const nodes = rollup?.contexts?.nodes || [];
   const actions = nodes.filter((n) => n.checkSuite?.app?.slug === "github-actions");
   const counted = actions.length ? actions : nodes;
   // The newest check suite of each workflow (or app); older suites were superseded, whatever they reported.
@@ -215,15 +217,23 @@ function ciState(nodes = []) {
     const res = result(n);
     return { name: `${n.name || n.context}${res === "STUCK" ? " (stuck)" : ""}`, url: n.detailsUrl || n.targetUrl || null, runId: n.checkSuite?.workflowRun?.databaseId || null, result: res };
   });
-  const failing = runs.filter((r) => FAILED.includes(r.result)).map(({ name, url, runId }) => ({ name, url, runId }));
+  // A run that's still going (or stuck) can't be re-run: GitHub refuses until it finishes, so its failures get no runId.
+  const busy = new Set(runs.filter((r) => r.result === "PENDING" || r.result === "STUCK").map((r) => r.runId));
+  const failing = runs.filter((r) => FAILED.includes(r.result)).map(({ name, url, runId }) => ({ name, url, runId: busy.has(runId) ? null : runId }));
   const pending = runs.some((r) => r.result === "PENDING" || r.result === "EXPECTED");
-  return { state: failing.length ? "FAILURE" : pending ? "PENDING" : "SUCCESS", failing };
+  const state = failing.length ? "FAILURE" : pending ? "PENDING" : "SUCCESS";
+  // Past the first 100 checks the rest weren't read: never call green what GitHub's own rollup doesn't.
+  if (state === "SUCCESS" && rollup.contexts.pageInfo?.hasNextPage && rollup.state && rollup.state !== "SUCCESS") return { state: rollup.state, failing };
+  return { state, failing };
 }
 
-/** The newest review request for me (or, failing that, for one of my teams). */
+const askedDirectly = (node, login) => !!node.reviewRequests?.nodes?.some((r) => r.requestedReviewer?.login === login);
+
+/** The newest review request for me, while it's still open (or, failing that, for one of my teams). */
 function requestedAt(node, login) {
   const asked = node.requests?.nodes?.filter((e) => e.createdAt) || [];
-  return (asked.filter((e) => e.requestedReviewer?.login === login).at(-1) || asked.filter((e) => e.requestedReviewer?.__typename === "Team").at(-1))?.createdAt || null;
+  const mine = askedDirectly(node, login) && asked.filter((e) => e.requestedReviewer?.login === login).at(-1);
+  return (mine || asked.filter((e) => e.requestedReviewer?.__typename === "Team").at(-1))?.createdAt || null;
 }
 
 /** A GraphQL node → the flat item the app uses. `ctx` is `{ login, approvals: { slug: count } }`. */
@@ -233,7 +243,7 @@ function toItem(node, ctx) {
   const isPR = node.__typename === "PullRequest";
   const reviews = node.latestReviews?.nodes || [];
   const commit = node.commits?.nodes?.[0]?.commit;
-  const checks = node.checks && ciState(node.checks.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes || []);
+  const checks = node.checks && ciState(node.checks.nodes?.[0]?.commit?.statusCheckRollup);
   const myReview = node.myReviews?.nodes?.[0];
   const author = who(node.author);
   const comments = node.recent?.nodes;
@@ -256,7 +266,7 @@ function toItem(node, ctx) {
       readyAt: node.readyEvents?.nodes?.[0]?.createdAt || node.createdAt,
       requestedAt: requestedAt(node, login),
       // Asked directly, not only through a team: "Remove me" can only take back a request like that.
-      askedMe: !!node.reviewRequests?.nodes?.some((r) => r.requestedReviewer?.login === login),
+      askedMe: askedDirectly(node, login),
       reviewDecision: node.reviewDecision,
       mergeable: node.mergeable,
       additions: node.additions,
@@ -270,7 +280,7 @@ function toItem(node, ctx) {
       approvals: reviews.filter((r) => r.state === "APPROVED").map((r) => who(r.author)),
       changeRequests: reviews.filter((r) => r.state === "CHANGES_REQUESTED").map((r) => who(r.author)),
       // How many approvals the repo wants before merging (Settings → Repositories → Edit repositories).
-      approvalsNeeded: ctx.approvals?.[repo] || 1,
+      approvalsNeeded: ctx.approvals?.[repo.toLowerCase()] || 1,
       queue: node.mergeQueueEntry ? { state: node.mergeQueueEntry.state, position: node.mergeQueueEntry.position } : null,
       autoMerge: !!node.autoMergeRequest,
       canAutoMerge: !!node.viewerCanEnableAutoMerge,
@@ -369,7 +379,8 @@ export async function fetchDashboard({ host, token, login, repos, includeTeamRev
   };
   if (!includeTeamReviews) delete queries.teamReviews;
 
-  const ctx = { login, approvals: Object.fromEntries(repos.map((r) => [r.slug, r.approvals])) };
+  // GitHub spells a repo its own way ("nameWithOwner"), which may differ in case from how it was typed.
+  const ctx = { login, approvals: Object.fromEntries(repos.map((r) => [r.slug.toLowerCase(), r.approvals])) };
   // Board statuses are extra: a token without `read:project` still gets the triage label.
   const boardTriage = fetchBoardTriage(host, token, repos, ctx).catch(() => []);
   const watched = Object.keys(watching).slice(0, 60);
@@ -385,7 +396,8 @@ export async function fetchDashboard({ host, token, login, repos, includeTeamRev
   const data = Object.assign({}, ...ok.map((r) => r.data));
   const errors = [...ok.flatMap((r) => r.errors), ...results.filter((r) => r.status === "rejected").map((r) => r.reason.message)];
   const { sso, scopes, expires } = ok[0];
-  const failed = Object.keys(queries).filter((k) => !data[k]);
+  // "repos" (each repo's main, release and labels) comes with the viewer, in the lightest part.
+  const failed = [...Object.keys(queries).filter((k) => !data[k]), ...(data.viewer ? [] : ["repos"])];
   if (failed.length === Object.keys(queries).length) throw new GitHubError(errors[0] || `${host} returned no data for your searches.`, 200, sso);
 
   const health = {};
@@ -393,8 +405,7 @@ export async function fetchDashboard({ host, token, login, repos, includeTeamRev
     const node = data[`repo${i}`];
     const head = node?.defaultBranchRef?.target;
     if (!node) return;
-    const contexts = head?.statusCheckRollup?.contexts?.nodes;
-    const ci = ciState(contexts);
+    const ci = ciState(head?.statusCheckRollup);
     health[r.slug] = {
       release: node.releases?.nodes?.[0] || null,
       mergeMethod: node.viewerDefaultMergeMethod || "SQUASH",

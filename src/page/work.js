@@ -1,6 +1,6 @@
 // The work panel: the For you tab, the Issues and Pull requests tabs (GitHub's own views of them), snoozing, and the one-click fixes on rows (ready to merge, re-run CI, step off a stale review, close a stale PR).
 
-import { ageDays, plural, storage, tokenUrl, updateDay } from "../core.js";
+import { ageDays, hostOf, plural, storage, tokenUrl, updateDay } from "../core.js";
 import { TRIAGE_LABELS, addLabels, enableAutoMerge, removeReviewer, requestReviewers, rerunFailedJobs, setPrState } from "../github.js";
 import { STALE_DAYS, ageText, askedAt, bucket, checkHint, isBot, isSnoozed, prState, reviewSize, weekStats } from "../insights.js";
 import { repoBySlug } from "../repos.js";
@@ -8,7 +8,7 @@ import { requestSync, syncNotice, tokenNotice } from "./header.js";
 import { icon } from "./icons.js";
 import { html, nothing, render } from "./lit.js";
 import { renderAll } from "./main.js";
-import { $, $$, PRIVACY_URL, accountFor, aiOn, allTasks, bobTargets, connected, data, emptyState, foldSection, hostLinks, hosts, listSection, openFolds, ref, row, saveView, skeleton, state, toast, view, visibleTasks } from "./ui.js";
+import { $, $$, PRIVACY_URL, accountFor, aiOn, allTasks, bobTargets, connected, data, emptyState, foldSection, hostLinks, hosts, listSection, openFolds, ref, repoInfo, row, saveView, skeleton, state, toast, view, visibleTasks } from "./ui.js";
 
 // ---------- rows ----------
 
@@ -46,7 +46,7 @@ function ciMeta(pr) {
 
 /** Ready to merge: adds the repo's ready label and turns on auto-merge, whichever of the two apply. */
 function readyCta(pr) {
-  const label = data().repos?.[pr.repo]?.readyLabel;
+  const label = repoInfo(hostOf(pr.url), pr.repo)?.readyLabel;
   const addsLabel = label && !pr.labels.includes(label);
   const merges = pr.canAutoMerge && !pr.autoMerge;
   if (!addsLabel && !merges) return null;
@@ -474,7 +474,7 @@ async function change(el, busy, run, done, undo = null) {
 const fixActions = {
   "pr-ready": (el) => {
     const pr = findPr(el.dataset.id);
-    const label = data().repos?.[pr.repo]?.readyLabel;
+    const label = repoInfo(hostOf(pr.url), pr.repo)?.readyLabel;
     const { host, token } = accountFor(pr);
     const merges = pr.canAutoMerge && !pr.autoMerge;
     change(
@@ -482,7 +482,7 @@ const fixActions = {
       "Marking…",
       async () => {
         if (label && !pr.labels.includes(label)) await addLabels(host, token, pr.repo, pr.number, [label]);
-        if (merges) await enableAutoMerge(host, token, pr.id, data().repos[pr.repo]?.mergeMethod);
+        if (merges) await enableAutoMerge(host, token, pr.id, repoInfo(host, pr.repo)?.mergeMethod);
       },
       merges ? `Auto-merge is on for #${pr.number}. GitHub merges it once checks pass.` : `Marked #${pr.number} ready to merge`
     );

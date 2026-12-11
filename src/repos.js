@@ -50,8 +50,11 @@ const githubLinks = (url) => ({
 /** A repo's issues or pulls link → its repo as saved, else null. */
 const issuesRepo = (href) => (/^https:\/\/[^/]+\/[^/]+\/[^/?#]+\/(issues|pulls)/.test(href || "") ? repoField(href) : null);
 
-/** An entry in the old shape ({ id, name, short, github: { buttons }, website, … }) → today's. */
-export function upgradeRepo(entry) {
+/**
+ * An entry in the old shape ({ id, name, short, github: { buttons }, website, … }) → today's. What the old
+ * shape didn't have (the approvals rule) comes from the same repo in `defaults`, the bookmarks.json entries.
+ */
+export function upgradeRepo(entry, defaults = []) {
   const old = ["github", "website", "storybooks", "others"].filter((key) => entry?.[key]);
   if (!old.length) return entry;
   const repo = old.flatMap((key) => entry[key].buttons || []).map((b) => issuesRepo(b.href)).find(Boolean) || "";
@@ -61,7 +64,8 @@ export function upgradeRepo(entry) {
     const kept = (entry[key].buttons || []).filter((b) => b.href && issuesRepo(b.href) !== repo);
     if (kept.length) links[entry[key].title] = Object.fromEntries(kept.map((b) => [b.label, b.href]));
   }
-  const { clone, approvals, icon } = entry;
+  const { clone, icon } = entry;
+  const approvals = entry.approvals ?? defaults.find((d) => repoField(d.repo)?.toLowerCase() === repo.toLowerCase())?.approvals;
   return JSON.parse(JSON.stringify({ repo, name: entry.short || entry.name, clone, approvals, icon, links: Object.keys(links).length ? links : undefined }));
 }
 
@@ -93,7 +97,7 @@ function build(entry, i) {
 
 export async function fileRepos() {
   try {
-    return (await (await fetch(chrome.runtime.getURL("bookmarks.json"))).json()).map(upgradeRepo);
+    return (await (await fetch(chrome.runtime.getURL("bookmarks.json"))).json()).map((e) => upgradeRepo(e));
   } catch (err) {
     console.error("Couldn't load bookmarks.json", err);
     return [];
@@ -102,8 +106,13 @@ export async function fileRepos() {
 
 async function loadRepos() {
   const { repoData } = await storage.get("repoData");
-  raw = Array.isArray(repoData) ? repoData.map(upgradeRepo) : await fileRepos();
-  repos.splice(0, repos.length, ...raw.map(build));
+  const file = await fileRepos();
+  raw = Array.isArray(repoData) ? repoData.map((e) => upgradeRepo(e, file)) : file;
+  const built = raw.map(build);
+  // IDs that come out the same ("org/foo.bar" and "org/foo-bar") are told apart by the repos' full names.
+  const seen = built.map((r) => r.id);
+  for (const r of built) if (r.slug && seen.indexOf(r.id) !== seen.lastIndexOf(r.id)) r.id = repoName(r).toLowerCase();
+  repos.splice(0, repos.length, ...built);
   return repos;
 }
 

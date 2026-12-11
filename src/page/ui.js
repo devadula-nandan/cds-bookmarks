@@ -56,6 +56,13 @@ export function hostLinks(url, label = "Open on GitHub") {
   return all.length > 1 ? html`<span class="work__foot-group">${links}</span>` : links;
 }
 
+/** A repo's synced info (main, release, ready label, merge method) on its own host, whatever the case it's spelled in. */
+export function repoInfo(host, slug) {
+  const repos = state.cache?.byHost?.[host]?.repos || {};
+  const key = Object.keys(repos).find((k) => k.toLowerCase() === String(slug).toLowerCase());
+  return key ? repos[key] : null;
+}
+
 /** The account an item belongs to, `{ host, token, login }`, for the changes made from the page. */
 export function accountFor(item) {
   const host = hostOf(item.url);

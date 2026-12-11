@@ -184,6 +184,19 @@ async function syncHost(host, account, settings, watching) {
   return { login, data, inbox: inboxOk, inboxError };
 }
 
+/**
+ * A host's data with what the parts of the query that failed (`data.failed`) brought last time, from `kept`:
+ * their PRs stay shown, and their changes are still compared on the next sync.
+ */
+function withKept(data, kept) {
+  if (!kept || !data.failed.length) return data;
+  const out = { ...data };
+  for (const k of data.failed) if (kept[k]) out[k] = kept[k];
+  // Followed threads come from the comments and 👀 searches.
+  if (data.failed.some((k) => k === "commented" || k === "eyes")) out.following = kept.following;
+  return out;
+}
+
 const LISTS = ["reviews", "mine", "assigned", "mentions", "triage", "merged", "reviewed", "reviewedOpen", "teamReviews", "created", "mentioning"];
 
 /** Every host's dashboard as one, the shape the page and the badge read. */
@@ -237,11 +250,12 @@ export async function sync() {
         if (prevAll[host]) snapshots[host] = prevAll[host];
         return;
       }
-      byHost[host] = r.data;
-      const next = snapshot(r.data, r.inbox);
+      const data = withKept(r.data, cache?.byHost?.[host]);
+      byHost[host] = data;
+      const next = snapshot(data, r.inbox);
       const prev = prevAll[host];
       // The first sync only records a baseline; after that, differences become activity.
-      if (prev) events.push(...changes({ ...next, ...prev, inbox: prev.inbox || next.inbox }, r.data, r.inbox));
+      if (prev) events.push(...changes({ ...next, ...prev, inbox: prev.inbox || next.inbox }, data, r.inbox));
       events.push(...tokenWarning(host, r.data.tokenExpires));
       snapshots[host] = next;
       const account = accounts[host];

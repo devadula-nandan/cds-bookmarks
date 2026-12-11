@@ -5,6 +5,15 @@ import { esc } from "../core.js";
 import { Marked, Renderer } from "../vendor/marked.esm.js";
 import DOMPurify from "../vendor/purify.es.js";
 
+/** A link's path as text: decodeURI, unless its escapes are malformed ("100%.js"), in which case it's taken as written. */
+const decoded = (path) => {
+  try {
+    return decodeURI(path);
+  } catch {
+    return path;
+  }
+};
+
 // ---------- syntax highlighting: Prism (src/vendor/prism.js, loaded by index.html) ----------
 // Prism knows the usual short names (js, ts, sh, py, yml, html); these are the others Bob uses.
 const LANG = { mjs: "js", cjs: "js", zsh: "bash", htm: "html", vue: "html" };
@@ -112,7 +121,7 @@ const md = new Marked({
         return `<a href="${esc(href)}" target="_blank" rel="noopener">${shown}</a>`;
       }
       const [, path = href, line = ""] = href.match(/^([^#]+?)(?:(?::|#L)(\d+)\S*)?$/) || [];
-      const file = decodeURI(path);
+      const file = decoded(path);
       const where = `${file}${line ? `:${line}` : ""}`;
       const to = files?.(file, line);
       if (!to) return `<span class="md-file md-path" data-tooltip="${esc(where)}">${label}</span>`;

@@ -262,6 +262,12 @@ const isolated = (report) => {
 };
 
 /**
+ * Whether a report's follow-ups may edit files: only in its own worktree, and only for the repo's newest hunt
+ * there, as each hunt moves the worktree to the latest main (keeping changes from earlier follow-ups in a stash).
+ */
+const editable = (report) => isolated(report) && state.bugHunts.find((h) => h.repo === report.repo && isolated(h))?.id === report.id;
+
+/**
  * A hunt report in the Bob sheet. Follow-ups ("draft the fix", "is this really a bug?") run in the same
  * clone and are saved on the report, so reopening it brings them back. When a follow-up changes what
  * the report says, Bob rewrites it: the new version replaces the report, and the old one is kept for Undo.
@@ -272,9 +278,8 @@ export function openReport(report) {
     title: sheetTitle(report),
     subtitle: sheetSubtitle(report),
     trigger: `[data-action="hunt-open"][data-id="${CSS.escape(report.id)}"]`,
-    // In the hunt's own worktree, follow-ups such as "draft the fix" may edit files. A hunt that fell back to
-    // the user's clone keeps them read-only (for reports saved before `worktree` was: when the path is the clone).
-    opts: { workspace: report.path, edit: isolated(report) },
+    // In the newest hunt's own worktree, follow-ups such as "draft the fix" may edit files (see editable()).
+    opts: { workspace: report.path, edit: editable(report) },
     answer: { text: report.markdown, at: report.revisedAt || report.at, label: report.revisedFor ? "Revised" : "Reported", log: report.log },
     thread: report.thread,
     // The turns after the report itself, which the prompt has as it stands now.

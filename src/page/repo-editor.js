@@ -118,7 +118,8 @@ export function bindEditor() {
     try {
       const parsed = JSON.parse(await file.text());
       if (!Array.isArray(parsed)) throw new Error("expected a list of repos");
-      draft = parsed.map(upgradeRepo);
+      const file = await fileRepos();
+      draft = parsed.map((e) => upgradeRepo(e, file));
       renderEditor();
       toast(`Imported ${file.name}. Save to use it.`, "success");
     } catch (err) {
