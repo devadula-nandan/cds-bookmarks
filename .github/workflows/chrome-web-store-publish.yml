@@ -1,9 +1,17 @@
 name: chrome-web-store-publish
 
-# Run workflow: bumps the version in manifest.json, uploads to the Chrome Web
-# Store, then pushes the "Release x.y.z" commit, the vx.y.z tag and a GitHub
-# release with the zip. A failed upload pushes nothing, so no version is lost.
-# Pushing a v* tag yourself skips the bump and publishes the manifest as is.
+# Run workflow (from main): takes the next version after the newest v* tag,
+# uploads the zip to the Chrome Web Store and submits it for review, then tags
+# a "Release x.y.z" commit vx.y.z and makes a GitHub release with the zip.
+# main only takes pull requests, so that commit is reachable from its tag only
+# and main's manifest.json keeps its version: the next run counts on from the
+# newest tag. A failed upload tags nothing, so no version is lost.
+# Pushing a v* tag yourself publishes that commit's manifest version as is.
+#
+# Signing in needs no stored secret: Workload Identity Federation swaps
+# GitHub's OIDC token for a short-lived token of a service account that the
+# store's Developer Dashboard lets publish. Google accepts it only from this
+# repository's main branch and v* tags. scripts/setup-publishing.sh sets it up.
 on:
   workflow_dispatch:
     inputs:
@@ -20,58 +28,135 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: write # push the release tag and create the GitHub release
+  id-token: write # sign in to Google Cloud
+
+concurrency:
+  group: chrome-web-store-publish
 
 env:
   ZIP_FILE: dist/dev-dashboard.zip
+  ITEM: publishers/PUBLISHER_ID/items/kkfeeieiijlklgllbahnppmefcfcahkm
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Bump version
-        if: github.event_name == 'workflow_dispatch'
+      - name: Check the branch
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v')
         run: |
-          node -e "
-            const fs = require('fs');
-            const text = fs.readFileSync('manifest.json', 'utf8');
-            const [major, minor, patch] = JSON.parse(text).version.split('.').map(Number);
-            const next = {
-              major: [major + 1, 0, 0],
-              minor: [major, minor + 1, 0],
-              patch: [major, minor, patch + 1],
-            }['${{ inputs.bump }}'].join('.');
-            fs.writeFileSync('manifest.json', text.replace(/(\"version\": \")[^\"]+/, '\$1' + next));
-          "
+          echo "::error::Run this from main. Google accepts sign-ins only from main and v* tags."
+          exit 1
 
-      - name: Read version
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # every tag, to find the newest version
+
+      - name: Pick the version
         id: version
-        run: echo "version=$(node -p "require('./manifest.json').version")" >> "$GITHUB_OUTPUT"
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            node -e '
+              const fs = require("fs");
+              const tags = require("child_process").execSync("git tag", { encoding: "utf8" }).match(/^v\d+\.\d+\.\d+$/gm) || [];
+              const text = fs.readFileSync("manifest.json", "utf8");
+              const [major, minor, patch] = [JSON.parse(text).version, ...tags]
+                .map((v) => v.replace(/^v/, "").split(".").map(Number))
+                .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2])
+                .pop();
+              const next = {
+                major: [major + 1, 0, 0],
+                minor: [major, minor + 1, 0],
+                patch: [major, minor, patch + 1],
+              }[process.env.BUMP].join(".");
+              fs.writeFileSync("manifest.json", text.replace(/("version": ")[^"]+/, "$1" + next));
+            '
+          fi
+          version=$(node -p 'require("./manifest.json").version')
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in manifest.json."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Build extension zip
         run: sh scripts/package.sh
 
-      - name: Upload to Chrome Web Store
-        uses: mnao305/chrome-extension-upload@v6.0.0
+      - name: Sign in to Google Cloud
+        id: google
+        uses: google-github-actions/auth@v3
         with:
-          file-path: ${{ env.ZIP_FILE }}
-          extension-id: ${{ secrets.CHROME_EXTENSION_ID }}
-          client-id: ${{ secrets.CHROME_CLIENT_ID }}
-          client-secret: ${{ secrets.CHROME_CLIENT_SECRET }}
-          refresh-token: ${{ secrets.CHROME_REFRESH_TOKEN }}
+          workload_identity_provider: projects/655721857234/locations/global/workloadIdentityPools/github/providers/cds-bookmarks
+          service_account: cws-publisher@cds-bookmarks.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
 
-      - name: Push release commit and tag
+      - name: Upload to the Chrome Web Store and submit for review
+        env:
+          TOKEN: ${{ steps.google.outputs.access_token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          API: https://chromewebstore.googleapis.com
+        run: |
+          reply="$RUNNER_TEMP/reply.json"
+          # call METHOD URL [curl options]: saves the reply in $reply, or stops with Google's error
+          call() {
+            method=$1 url=$2
+            shift 2
+            status=$(curl -sS --retry 3 -o "$reply" -w '%{http_code}' -X "$method" \
+              -H "Authorization: Bearer $TOKEN" "$@" "$url")
+            if [ "$status" -ge 300 ]; then
+              echo "$(cat "$reply")"
+              echo "::error::${url##*:} failed with HTTP $status: $(jq -r '.error.message // empty' "$reply" 2>/dev/null)"
+              exit 1
+            fi
+          }
+
+          echo "Uploading version $VERSION"
+          call POST "$API/upload/v2/$ITEM:upload" -H 'Content-Type: application/zip' --data-binary "@$ZIP_FILE"
+          state=$(jq -r .uploadState "$reply")
+          for _ in $(seq 30); do
+            case $state in *IN_PROGRESS) ;; *) break ;; esac
+            sleep 10
+            call GET "$API/v2/$ITEM:fetchStatus"
+            state=$(jq -r .lastAsyncUploadState "$reply")
+          done
+          if [ "$state" != SUCCEEDED ]; then
+            echo "$(cat "$reply")"
+            echo "::error::The store didn't take the zip: upload state $state."
+            exit 1
+          fi
+
+          echo "Submitting version $VERSION for review"
+          call POST "$API/v2/$ITEM:publish" -H 'Content-Type: application/json' -d '{}'
+          jq -r '.warningInfo.warnings[]? | "::warning::\(.reason): \(.description)"' "$reply"
+          state=$(jq -r .state "$reply")
+          case $state in
+            PENDING_REVIEW | STAGED | PUBLISHED | PUBLISHED_TO_TESTERS) ;;
+            *)
+              echo "$(cat "$reply")"
+              echo "::error::Submitting ended in state $state."
+              exit 1
+              ;;
+          esac
+          echo "Version $VERSION: $state" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Tag the release
         if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -am "Release ${{ steps.version.outputs.version }}"
-          git tag "v${{ steps.version.outputs.version }}"
-          git push origin "HEAD:${{ github.ref_name }}" "v${{ steps.version.outputs.version }}"
+          git commit -qam "Release $VERSION"
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${{ steps.version.outputs.version }}" "$ZIP_FILE" --generate-notes
+          VERSION: ${{ steps.version.outputs.version }}
+        run: gh release create "v$VERSION" "$ZIP_FILE" --verify-tag --generate-notes
