@@ -134,7 +134,9 @@ export async function hunt() {
   };
   try {
     // Hunt the latest main in a worktree of its own; if that fails (offline, say), hunt the clone as it is.
-    const git = await huntCheckout(repo.clone, repo.slug, repo.host).catch(() => gitInfo(repo.clone).then((info) => ({ ...info, path: repo.clone })));
+    const git = await huntCheckout(repo.clone, repo.slug, repo.host)
+      .then((info) => ({ ...info, worktree: true }))
+      .catch(() => gitInfo(repo.clone).then((info) => ({ ...info, path: repo.clone, worktree: false })));
     // Earlier finds, with what the user made of them, so Bob looks elsewhere and learns what isn't a bug.
     const verdicts = { real: " (confirmed a real bug)", not: " (not a bug)" };
     const previous = bugHunts
@@ -151,6 +153,8 @@ export async function hunt() {
       day,
       repo: repo.slug,
       path: git.path,
+      // Whether `path` is the hunt's own worktree. If not, it's the user's clone, which follow-ups mustn't edit.
+      worktree: git.worktree,
       branch: git.branch,
       head: git.head,
       ...summary(meta),

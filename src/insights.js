@@ -131,8 +131,8 @@ export function focusQueue(data, settings) {
     if (pr.myReview && pr.lastCommitAt > pr.myReview.at)
       add(task(pr, "recheck", pr.myReview.state === "APPROVED" ? "low" : "medium", "New commits since your review", { detail: pr.myReview.state === "CHANGES_REQUESTED" ? "you requested changes" : null }));
 
-  // My own PRs are often assigned to me too; they're covered above and below.
-  for (const item of data.assigned.items) if (item.author !== settings.accounts[hostOf(item.url)]?.login) add(task(item, "assigned", item.kind === "pr" ? "medium" : "low", item.kind === "pr" ? "Assigned PR" : "Assigned issue"));
+  // My own PRs are often assigned to me too; they're covered above and below. My own issues aren't.
+  for (const item of data.assigned.items) if (item.kind !== "pr" || item.author !== settings.accounts[hostOf(item.url)]?.login) add(task(item, "assigned", item.kind === "pr" ? "medium" : "low", item.kind === "pr" ? "Assigned PR" : "Assigned issue"));
 
   // My PRs that need someone else: no review yet, short of approvals, or waiting on a designer.
   for (const pr of data.mine.items) {

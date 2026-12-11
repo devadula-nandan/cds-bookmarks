@@ -1,7 +1,7 @@
 // Syncing runs in the background worker: fetch GitHub, compare with the last sync, log what changed
 // to Activity and raise a desktop notification for the changes the user asked to hear about.
 
-import { connectedHosts, fmtTime, itemRef as ref, loadSettings, parseTime, repoShort, saveSettings, storage, todayKey, uid } from "./core.js";
+import { CACHE_VERSION, connectedHosts, currentCache, fmtTime, itemRef as ref, loadSettings, parseTime, repoShort, saveSettings, storage, todayKey, uid } from "./core.js";
 import { fetchDashboard, fetchInbox, fetchViewer } from "./github.js";
 import { checkNames, hasConflict, prState } from "./insights.js";
 import { enabledRepos, repoHosts } from "./repos.js";
@@ -85,10 +85,11 @@ function changes(prev, data, inbox) {
     if (pr.ci !== before.ci && red(pr.ci))
       add("ciFailed", `ci:${pr.id}:${stamp}`, pr.failingChecks.length ? `${checkNames(pr.failingChecks)} failed on ${ref(pr)}` : `CI failed on ${ref(pr)}`, pr.title, pr.failingChecks[0]?.url || `${pr.url}/checks`, pr.repo);
     if (pr.ci !== before.ci && pr.ci === "SUCCESS" && before.ci) add("ciPassed", `ci:${pr.id}:${stamp}`, `CI passed on ${ref(pr)}`, pr.title, pr.url, pr.repo);
-    // Each new approval, counted against the repo's rule ("1 of 2 approvals" until it's ready to merge).
+    // Each new approval, counted against the repo's rule ("1 of 2 approvals"), then what's left once there are enough.
     if (pr.approvals.length > (before.approvals ?? pr.approvals.length)) {
       const enough = pr.approvals.length >= pr.approvalsNeeded;
-      add("approved", `appr:${pr.id}:${pr.approvals.length}`, `${pr.approvals.at(-1)} approved ${ref(pr)}`, `${enough ? (prState(pr) === "design" ? "Waiting on design review" : "Ready to merge") : `${pr.approvals.length} of ${pr.approvalsNeeded} approvals`} · ${pr.title}`, pr.url, pr.repo);
+      const status = (enough && APPROVED_STATUS[prState(pr)]) || `${pr.approvals.length} of ${pr.approvalsNeeded} approvals`;
+      add("approved", `appr:${pr.id}:${pr.approvals.length}:${stamp}`, `${pr.approvals.at(-1)} approved ${ref(pr)}`, `${status} · ${pr.title}`, pr.url, pr.repo);
     }
     // Still open but out of the queue: a check failed in the merge group, or someone took it out.
     if (before.queued && !pr.queue) add("dequeued", `dequeued:${pr.id}:${stamp}`, `${ref(pr)} left the merge queue`, pr.title, `${pr.url}/checks`, pr.repo);
@@ -130,6 +131,18 @@ function changes(prev, data, inbox) {
 
   return events;
 }
+
+/** What a PR with enough approvals still waits on, by prState(). */
+const APPROVED_STATUS = {
+  ready: "Ready to merge",
+  autoMerge: "Auto-merge is on",
+  queued: "In the merge queue",
+  design: "Waiting on design review",
+  ciFailed: "Approved, but CI is failing",
+  conflict: "Approved, but it has a merge conflict",
+  changes: "Approved, but changes were requested",
+  draft: "Approved, but still a draft",
+};
 
 /** A week before a host's token expires, one warning a day; syncing that host stops working the day it does. */
 function tokenWarning(host, expires) {
@@ -203,7 +216,10 @@ export async function sync() {
   await setStatus({ syncing: true, startedAt: new Date().toISOString() });
 
   try {
-    const { watching = {}, snapshot: prevAll = {}, cache } = await storage.get(["watching", "snapshot", "cache"]);
+    const { watching = {}, snapshot: savedSnapshots, cache: savedCache } = await storage.get(["watching", "snapshot", "cache"]);
+    // Data and snapshots are saved together, so ones from an older version are dropped together: this sync is a baseline.
+    const cache = currentCache(savedCache);
+    const prevAll = (cache && savedSnapshots) || {};
     const results = await Promise.all(hosts.map((h) => syncHost(h, settings.accounts[h], settings, watching).catch((err) => err)));
     const failures = results.map((r, i) => r instanceof Error && { host: hosts[i], err: r }).filter(Boolean);
     if (failures.length === hosts.length) throw failures[0].err;
@@ -237,7 +253,7 @@ export async function sync() {
     });
 
     const data = merge(byHost);
-    await storage.set({ cache: { data, byHost }, snapshot: snapshots, watching: updateWatching(watching, data.eyesSeen) });
+    await storage.set({ cache: { version: CACHE_VERSION, data, byHost }, snapshot: snapshots, watching: updateWatching(watching, data.eyesSeen) });
     await setStatus({
       syncing: false,
       at: new Date().toISOString(),

@@ -2,7 +2,7 @@
 // whenever storage changes (the background worker writes sync results there).
 
 import { ANSWERS } from "../bob.js";
-import { dayKey, loadDay, normalizeSettings, saveSettings, storage } from "../core.js";
+import { currentCache, dayKey, loadDay, normalizeSettings, saveSettings, storage } from "../core.js";
 import { reposReady } from "../repos.js";
 import { bindBobEffects, bindBobSheet, bobActions, hasMinimised, markTriggers, openFromTrigger, renderBob, submitBobForm } from "./bob.js";
 import { bindActivity, headerActions, maybeSync, renderActivity, renderMasthead, renderRepos, renderTools, requestSync } from "./header.js";
@@ -60,7 +60,7 @@ async function onSubmit(e) {
     renderSettings();
     checkBob();
   }
-  if (name.startsWith("bob-")) submitBobForm(name, value);
+  if (name.startsWith("bob-")) submitBobForm(name, value, form);
 }
 
 function onChange(e) {
@@ -115,7 +115,7 @@ function onStorage(changes) {
     if (state.settings.theme !== theme) applyTheme();
     if ($("#settings").open) renderSettings();
   }
-  if (changes.cache) state.cache = value("cache", null);
+  if (changes.cache) state.cache = currentCache(value("cache", null));
   if (changes.status) state.status = value("status", {});
   if (changes.activity) state.activity = value("activity", []);
   if (changes.activitySeenAt) state.seenAt = value("activitySeenAt", null);
@@ -137,7 +137,7 @@ async function load() {
   const saved = await storage.get(null);
   Object.assign(state, {
     settings: normalizeSettings(saved.settings),
-    cache: saved.cache || null,
+    cache: currentCache(saved.cache),
     status: saved.status || {},
     activity: saved.activity || [],
     seenAt: saved.activitySeenAt || null,

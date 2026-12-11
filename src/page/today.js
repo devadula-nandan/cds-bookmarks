@@ -254,6 +254,13 @@ const snapshot = (report) => Object.fromEntries(VERSIONED.map((k) => [k, report[
 const sheetTitle = (report) => (report.found ? report.title : "Bug hunt: nothing found");
 const sheetSubtitle = (report) => `Bug of the day · ${repoShort(report.repo)}${report.file ? ` · ${report.file.split("/").pop()}${report.line ? `:${report.line}` : ""}` : ""}`;
 
+/** Whether a hunt ran in a worktree of its own. Reports from before this was saved say so by their path. */
+const isolated = (report) => {
+  if (report.worktree !== undefined) return report.worktree;
+  const clone = repoBySlug(report.repo)?.clone;
+  return !!clone && report.path !== clone;
+};
+
 /**
  * A hunt report in the Bob sheet. Follow-ups ("draft the fix", "is this really a bug?") run in the same
  * clone and are saved on the report, so reopening it brings them back. When a follow-up changes what
@@ -265,8 +272,9 @@ export function openReport(report) {
     title: sheetTitle(report),
     subtitle: sheetSubtitle(report),
     trigger: `[data-action="hunt-open"][data-id="${CSS.escape(report.id)}"]`,
-    // The hunt's own worktree: follow-ups such as "draft the fix" may edit files there.
-    opts: { workspace: report.path, edit: true },
+    // In the hunt's own worktree, follow-ups such as "draft the fix" may edit files. A hunt that fell back to
+    // the user's clone keeps them read-only (for reports saved before `worktree` was: when the path is the clone).
+    opts: { workspace: report.path, edit: isolated(report) },
     answer: { text: report.markdown, at: report.revisedAt || report.at, label: report.revisedFor ? "Revised" : "Reported", log: report.log },
     thread: report.thread,
     // The turns after the report itself, which the prompt has as it stands now.

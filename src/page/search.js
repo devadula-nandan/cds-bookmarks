@@ -91,7 +91,8 @@ function search(entries, q) {
   const [idxs, info, order] = fuzzy.search(
     entries.map((e) => `${e.label} ${e.hint || ""} ${e.terms || ""}`),
     q,
-    1
+    // Terms in any order, ranked (`true` allows up to uFuzzy's limit; a number would cap it and drop ranking).
+    true
   );
   if (!idxs) return [];
   return order ? order.map((i) => entries[info.idx[i]]) : idxs.map((i) => entries[i]);

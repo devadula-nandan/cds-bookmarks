@@ -338,10 +338,13 @@ export function bindBobSheet() {
 }
 
 /** Forms inside the sheet (main.js routes submits here). */
-export function submitBobForm(form, value) {
+export function submitBobForm(form, value, el) {
   const s = shown;
   if (!s || !value) return;
-  if (form === "bob-follow" && !s.controller) run(s, value);
+  if (form === "bob-follow" && !s.controller) {
+    el.reset();
+    run(s, value);
+  }
   if (form === "bob-query") go(searchUrl(value));
   if (form === "bob-input") {
     // The Slack thread is in: write the draft minimised, like any other Bob button.

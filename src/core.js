@@ -18,6 +18,13 @@ export const apiUrl = (host, path) => (host === "github.com" ? `https://api.gith
 /** A new classic token with the scopes the dashboard needs, on that host. */
 export const tokenUrl = (host = "github.com") => `https://${host}/settings/tokens/new?scopes=repo,notifications,read:org,read:project&description=Dev%20Dashboard`;
 
+/**
+ * The shape of the synced data (`cache`). Bumped when it changes: data synced by an older version is
+ * dropped rather than read in the wrong shape, and the next sync, a few seconds later, fills it again.
+ */
+export const CACHE_VERSION = 2;
+export const currentCache = (cache) => (cache?.version === CACHE_VERSION ? cache : null);
+
 /** "github.ibm.com" for any link on that host: which account an item belongs to. */
 export const hostOf = (url) => new URL(url).host;
 
@@ -115,13 +122,17 @@ export function defaultSettings() {
   };
 }
 
+// Repo IDs from before an ID came from the repo, as switched-off repos were saved then.
+const OLD_REPO_IDS = { cds: "carbon-design-system-carbon", c4ai: "carbon-design-system-carbon-ai-chat", labs: "carbon-design-system-carbon-labs", charts: "carbon-design-system-carbon-charts" };
+
 /** Saved settings filled in with defaults for anything missing. */
 export function normalizeSettings(saved = {}) {
   const base = defaultSettings();
   // Before GitHub Enterprise support there was one github.com token.
   const { token, login, tokenScopes, ...rest } = saved;
   const accounts = saved.accounts || (token ? { "github.com": { token, login, scopes: tokenScopes } } : {});
-  return { ...base, ...rest, accounts, notifyOn: { ...base.notifyOn, ...saved.notifyOn } };
+  const disabledRepos = (rest.disabledRepos || base.disabledRepos).map((id) => OLD_REPO_IDS[id] || id);
+  return { ...base, ...rest, accounts, disabledRepos, notifyOn: { ...base.notifyOn, ...saved.notifyOn } };
 }
 
 /** Hosts with a token, e.g. ["github.com", "github.ibm.com"]. */

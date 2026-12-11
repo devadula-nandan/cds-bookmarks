@@ -226,6 +226,8 @@ export async function connect(token, form) {
     requestSync();
   } catch (err) {
     toast(`Couldn't connect: ${err.message}`, "error");
+  } finally {
+    // lit keeps the same button, so it stays disabled unless re-enabled here.
     submit.disabled = false;
   }
 }

@@ -92,6 +92,9 @@ const MY_REVIEW = "myReviews: reviews(author: $login, last: 1) { nodes { state s
 /** When reviews were requested, so a review's age counts from the request rather than from the PR's creation. */
 const REQUESTS = "requests: timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 10) { nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } } }";
 
+/** Who's asked for a review now: requests still open, which the events above can't tell (they may be answered, or older than the last ten). */
+const OPEN_REQUESTS = "reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { login } } } }";
+
 /** The first reviews on a merged PR, for how long it waited. */
 const FIRST_REVIEWS = `firstReviews: reviews(first: 10) { nodes { submittedAt ${ACTOR} } }`;
 
@@ -119,7 +122,7 @@ const search = (name, first, extra = "", prExtra = "") => `
 
 /** Each search: how many results, extra fields for issues and PRs, and extra fields for PRs only. */
 const SEARCHES = {
-  reviews: [50, "", READY + REQUESTS],
+  reviews: [50, "", READY + REQUESTS + OPEN_REQUESTS],
   mine: [50, "", READY + CHECKS + CAN_AUTO_MERGE],
   assigned: [50],
   mentions: [30],
@@ -252,7 +255,8 @@ function toItem(node, ctx) {
       // When it was marked ready for review (its creation, if it never was a draft): reviews wait from here.
       readyAt: node.readyEvents?.nodes?.[0]?.createdAt || node.createdAt,
       requestedAt: requestedAt(node, login),
-      askedMe: !!node.requests?.nodes?.some((e) => e.requestedReviewer?.login === login),
+      // Asked directly, not only through a team: "Remove me" can only take back a request like that.
+      askedMe: !!node.reviewRequests?.nodes?.some((r) => r.requestedReviewer?.login === login),
       reviewDecision: node.reviewDecision,
       mergeable: node.mergeable,
       additions: node.additions,

@@ -63,7 +63,8 @@ const closeCta = (pr) => ({ label: "Close", action: "pr-close", id: pr.id, toolt
 function taskCta(t) {
   if (t.kind === "ready") return readyCta(t.item);
   if (t.kind === "ciFailed") return rerunCta(t.item);
-  if (t.kind === "staleReview") return unrequestCta(t.item);
+  // "Remove me" can't take a request off a team.
+  if (t.kind === "staleReview") return t.item.askedMe ? unrequestCta(t.item) : null;
   if (t.kind === "stalePr") return closeCta(t.item);
   return null;
 }
@@ -154,6 +155,8 @@ function reviewRow(pr, team = false) {
   });
 }
 
+// listSection() passes each row's index as a second argument, so neither list gets reviewRow itself.
+const yourReviewRow = (pr) => reviewRow(pr, false);
 const teamReviewRow = (pr) => reviewRow(pr, true);
 
 const MY_REVIEW = { APPROVED: "You approved", CHANGES_REQUESTED: "You requested changes", COMMENTED: "You commented", DISMISSED: "Your review was dismissed" };
@@ -315,7 +318,7 @@ function pullRequestsTab(d) {
   const following = followingFold(d, "pr");
   return {
     body: any
-      ? html`${listSection("yours", "Needs your review", s.yours, reviewRow, byId)}${listSection("team", "Needs your teams' review", s.team, teamReviewRow, byId)}${listSection("drafts", "Your drafts", s.drafts, myPrRow, byId)}${listSection("waiting", "Waiting for review or checks", s.waiting, myPrRow, byId)}${listSection("action", "Needs action", s.action, myPrRow, byId)}${listSection("ready", "Ready to merge", s.ready, myPrRow, byId)}${foldSection("reviewed", "Reviewed by you", s.reviewed, reviewedRow, byId, "still open")}${following}`
+      ? html`${listSection("yours", "Needs your review", s.yours, yourReviewRow, byId)}${listSection("team", "Needs your teams' review", s.team, teamReviewRow, byId)}${listSection("drafts", "Your drafts", s.drafts, myPrRow, byId)}${listSection("waiting", "Waiting for review or checks", s.waiting, myPrRow, byId)}${listSection("action", "Needs action", s.action, myPrRow, byId)}${listSection("ready", "Ready to merge", s.ready, myPrRow, byId)}${foldSection("reviewed", "Reviewed by you", s.reviewed, reviewedRow, byId, "still open")}${following}`
       : html`${emptyState("check", "No open pull requests")}${following}`,
     foot: html`${weekLine(d)}${hostLinks((h) => (h === "github.com" ? `https://${h}/pulls/inbox` : `https://${h}/pulls`))}`,
   };
@@ -387,7 +390,8 @@ export function selectTab(id, focus = false) {
 
 /** J/K or the arrow keys move between rows. */
 export function moveInList(step) {
-  const titles = $$(".work__panel .item__title");
+  // Rows in a closed group are in the page but can't take focus.
+  const titles = $$(".work__panel .item__title").filter((a) => a.checkVisibility());
   if (!titles.length) return;
   const i = titles.indexOf(document.activeElement);
   const next = titles[i < 0 ? 0 : Math.min(Math.max(i + step, 0), titles.length - 1)];
