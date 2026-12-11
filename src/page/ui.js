@@ -1,10 +1,12 @@
 // The page's state (a copy of what's in storage) and small helpers shared by every part of the page.
 
 import { MODES, answerKey, modeFor } from "../bob.js";
-import { connectedHosts, esc, defaultSettings, timeAgo, todayKey } from "../core.js";
+import { connectedHosts, defaultSettings, hostOf, timeAgo, todayKey } from "../core.js";
 import { focusQueue, isSnoozed } from "../insights.js";
 import { enabledRepos, repoHosts, repoLabel, repos } from "../repos.js";
+import DOMPurify from "../vendor/purify.es.js";
 import { icon } from "./icons.js";
+import { html, live, nothing, repeat, unsafeHTML } from "./lit.js";
 
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -22,10 +24,10 @@ export const state = {
   clearedAt: null,
   huntState: {},
   bugHunts: [],
-  followHidden: {}, // followed threads hidden until their next reply
   untilChange: {}, // snoozed until the item has new activity
   answered: new Set(), // keys of Bob's saved answers
   bobStatus: null,
+  fixing: new Map(), // a row fix that's running ("action:id") → its button's label meanwhile
 };
 
 /** The selected work tab, remembered in this browser only. */
@@ -47,24 +49,24 @@ export const hosts = () => repoHosts(state.settings);
 export const repoScope = (host = hosts()[0]) => enabledRepos(state.settings).filter((r) => r.host === host).map((r) => `repo:${r.slug}`).join(" ");
 export const searchUrl = (q, host = hosts()[0] || "github.com") => `https://${host}/search?type=issues&q=${encodeURIComponent(q)}`;
 
-/** "Open on GitHub" links, one per host: `query(login, host)` builds each host's search. */
-export const searchLinks = (query, label = "Open on GitHub") => {
-  const all = hosts();
-  const links = all.map((h) => `<a class="link" href="${esc(searchUrl(query(state.settings.accounts[h]?.login || "@me", h), h))}">${all.length > 1 ? `Open on ${esc(h)}` : label}</a>`);
-  return links.length > 1 ? `<span class="work__foot-group">${links.join("")}</span>` : links.join("");
-};
+/** "Open on GitHub" links, one per host: `url(host)` gives each host's page. */
+export function hostLinks(url, label = "Open on GitHub") {
+  const all = hosts().length ? hosts() : ["github.com"];
+  const links = all.map((h) => html`<a class="link" href=${url(h)}>${all.length > 1 ? `Open on ${h}` : label}</a>`);
+  return all.length > 1 ? html`<span class="work__foot-group">${links}</span>` : links;
+}
 
-/** Assigned issues and mentions that aren't already under Pull requests. */
-export function issueItems(d) {
-  const taken = new Set([...d.reviews.items, ...d.mine.items].map((i) => i.id));
-  const out = [];
-  for (const [list, why] of [[d.assigned.items, "assigned"], [d.mentions.items, "mention"]])
-    for (const item of list)
-      if (!taken.has(item.id)) {
-        taken.add(item.id);
-        out.push({ item, why });
-      }
-  return out;
+/** A repo's synced info (main, release, ready label, merge method) on its own host, whatever the case it's spelled in. */
+export function repoInfo(host, slug) {
+  const repos = state.cache?.byHost?.[host]?.repos || {};
+  const key = Object.keys(repos).find((k) => k.toLowerCase() === String(slug).toLowerCase());
+  return key ? repos[key] : null;
+}
+
+/** The account an item belongs to, `{ host, token, login }`, for the changes made from the page. */
+export function accountFor(item) {
+  const host = hostOf(item.url);
+  return { host, ...state.settings.accounts[host] };
 }
 
 /** "error", "warning" or "success" for a repo's main branch. */
@@ -91,54 +93,89 @@ export function go(url, newTab) {
 
 export const agoText = (at) => (timeAgo(at) === "now" ? "just now" : `${timeAgo(at)} ago`);
 
-export const iconChip = (name, tone = "neutral") => `<span class="chip-icon tone-${tone}">${icon(name, 16)}</span>`;
+export const iconChip = (name, tone = "neutral") => html`<span class="chip-icon tone-${tone}">${icon(name, 16)}</span>`;
 
-export const timeEl = (at) => (at ? `<time class="item__time" data-at="${esc(at)}" data-tooltip="${esc(new Date(at).toLocaleString())}">${timeAgo(at)}</time>` : "");
+export const timeEl = (at) => (at ? html`<time class="item__time" data-tooltip=${new Date(at).toLocaleString()}>${timeAgo(at)}</time>` : nothing);
 
 /** "Carbon #123". */
-export const ref = (item) => `${esc(repoLabel(item.repo))} <span class="mono">#${item.number}</span>`;
+export const ref = (item) => html`${repoLabel(item.repo)} <span class="mono">#${item.number}</span>`;
+
+/** A repo's logo, an SVG from bookmarks.json (which anyone can edit), sanitized once. */
+const logos = new Map();
+export function logo(markup) {
+  if (!logos.has(markup)) logos.set(markup, DOMPurify.sanitize(String(markup || ""), { USE_PROFILES: { svg: true } }));
+  return unsafeHTML(logos.get(markup));
+}
+
+/** One fact in a sheet's facts strip (the review brief, the bug of the day): an icon and a few words, coloured by `tone` (success, error or warning). */
+export const fact = (iconName, content, { tone = "", tooltip = "" } = {}) =>
+  html`<span class="fact ${tone ? `fact--${tone}` : ""}" data-tooltip=${tooltip || nothing}>${icon(iconName, 14)}<span>${content}</span></span>`;
 
 /** Row key → what Bob should look at for that row's ✦ button. Rebuilt on every work render. */
 export const bobTargets = new Map();
 
-/** One row of a list. `bob` ({ item, kind, task }) adds Bob's button; `snooze` and `unfollow` add theirs. */
-export function row({ key, url, title, iconName, tone, meta, at, bob, snooze, unfollow }) {
-  let buttons = "";
+/**
+ * One row of a list. `bob` ({ item, kind, task }) adds Bob's button; `snooze` adds the snooze menu's.
+ * `cta` ({ label, action, id, tooltip, iconName, primary }) is the row's one-click fix, always in view;
+ * while it runs, `state.fixing` holds its progress label.
+ */
+export function row({ key, url, title, iconName, tone, meta, at, bob, snooze, cta }) {
+  const buttons = [];
   if (bob && aiOn()) {
     bobTargets.set(key, bob);
     const { label, verb } = MODES[modeFor(bob.item, bob.kind)];
     // Bob already answered this version of the item: the ✦ turns blue.
     const ready = state.answered.has(answerKey(bob));
-    buttons += `<button class="icon-btn icon-btn--sm bob-btn${ready ? " bob-made" : ""}" data-action="bob-item" data-key="${esc(key)}" data-tooltip="${esc(ready ? `${label} · answer ready` : verb)}" aria-label="${esc(verb)}">${icon("sparkle", 16)}</button>`;
+    buttons.push(html`<button class="icon-btn icon-btn--sm bob-btn ${ready ? "bob-made" : ""}" data-action="bob-item" data-key=${key} data-tooltip=${ready ? `${label} · answer ready` : verb} aria-label=${verb}>${icon("sparkle", 16)}</button>`);
   }
-  if (snooze) buttons += `<button class="icon-btn icon-btn--sm" data-action="snooze-menu" data-key="${esc(snooze)}" popovertarget="snooze-menu" data-tooltip="Snooze" aria-label="Snooze ${esc(title)}">${icon("snooze", 16)}</button>`;
-  if (unfollow) buttons += `<button class="icon-btn icon-btn--sm" data-action="unfollow" data-id="${esc(unfollow)}" data-tooltip="Hide until there's a new reply" aria-label="Hide ${esc(title)}">${icon("x", 16)}</button>`;
-  return `
+  if (snooze) buttons.push(html`<button class="icon-btn icon-btn--sm" data-action="snooze-menu" data-key=${snooze} popovertarget="snooze-menu" data-tooltip="Snooze" aria-label="Snooze ${title}">${icon("snooze", 16)}</button>`);
+  const busy = cta && state.fixing.get(`${cta.action}:${cta.id}`);
+  return html`
     <li class="item">
       ${iconChip(iconName, tone)}
       <div class="item__body">
-        <a class="item__title" href="${esc(url)}" data-focus="${esc(key)}">${esc(title)}</a>
+        <a class="item__title" href=${url}>${title}</a>
         <p class="item__meta">${meta}</p>
       </div>
-      <div class="item__end">${timeEl(at)}${buttons ? `<span class="item__actions">${buttons}</span>` : ""}</div>
+      ${cta
+        ? html`<button class="btn btn--sm ${cta.primary ? "btn--primary" : ""} item__cta" data-action=${cta.action} data-id=${cta.id} data-tooltip=${cta.tooltip || ""} ?disabled=${!!busy}>${busy || html`${cta.iconName ? icon(cta.iconName, 14) : nothing}${cta.label}`}</button>`
+        : nothing}
+      <div class="item__end">${timeEl(at)}${buttons.length ? html`<span class="item__actions">${buttons}</span>` : nothing}</div>
     </li>`;
 }
 
+/** Rows keyed by `key`, so a row (and focus in it) moves with its item when the list changes. */
+const rows = (items, render, key) => repeat(items, key, render);
+
 /** A titled list whose heading pins while its rows scroll. */
-export function listSection(id, title, items, render, hint = "") {
-  if (!items.length) return "";
-  return `<div class="section"><h3 class="group">${title} <span>${items.length}</span>${hint ? `<small>${hint}</small>` : ""}</h3><ul class="items items--${id}">${items.map(render).join("")}</ul></div>`;
+export function listSection(id, title, items, render, key, hint = "") {
+  if (!items.length) return nothing;
+  return html`<div class="section"><h3 class="group">${title} <span>${items.length}</span>${hint ? html`<small>${hint}</small>` : nothing}</h3><ul class="items items--${id}">${rows(items, render, key)}</ul></div>`;
 }
 
-export const skeleton = () => `<ul class="items" aria-hidden="true">${'<li class="item item--skeleton"><span class="sk sk--icon"></span><div class="item__body"><span class="sk sk--line"></span><span class="sk sk--short"></span></div></li>'.repeat(5)}</ul>`;
+/** Folded groups the user opened, kept open when a tab switch rebuilds the list. */
+export const openFolds = new Set();
 
-export const emptyState = (iconName, title, text = "") => `<div class="empty">${iconChip(iconName, "success")}<p class="empty__title">${title}</p>${text ? `<p class="empty__text">${text}</p>` : ""}</div>`;
+/** Like listSection, but folded until opened: for what can wait, such as stale items and dependency bumps. */
+export function foldSection(id, title, items, render, key, hint = "") {
+  if (!items.length) return nothing;
+  return html`<details class="section section--fold" data-fold=${id} ?open=${openFolds.has(id)}><summary class="group">${title} <span>${items.length}</span>${hint ? html`<small>${hint}</small>` : nothing}${icon("chevronDown", 14)}</summary><ul class="items items--${id}">${rows(items, render, key)}</ul></details>`;
+}
 
-export const toggle = ({ attrs, checked, label, hint = "", disabled = false }) => `
+/** A plain list of rows, keyed like listSection's. */
+export const itemList = (items, render, key) => html`<ul class="items">${rows(items, render, key)}</ul>`;
+
+const SKELETON_ROW = html`<li class="item item--skeleton"><span class="sk sk--icon"></span><div class="item__body"><span class="sk sk--line"></span><span class="sk sk--short"></span></div></li>`;
+export const skeleton = () => html`<ul class="items" aria-hidden="true">${[1, 2, 3, 4, 5].map(() => SKELETON_ROW)}</ul>`;
+
+export const emptyState = (iconName, title, text = "") => html`<div class="empty">${iconChip(iconName, "success")}<p class="empty__title">${title}</p>${text ? html`<p class="empty__text">${text}</p>` : nothing}</div>`;
+
+/** A switch. `data` is its data-* attribute, as [name, value]. */
+export const toggle = ({ data: [name, value], checked, label, hint = "", disabled = false }) => html`
   <label class="switch">
-    <input type="checkbox" role="switch" ${attrs} ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
+    <input type="checkbox" role="switch" data-setting=${name === "setting" ? value : nothing} data-repo-toggle=${name === "repo" ? value : nothing} .checked=${live(checked)} ?disabled=${disabled}>
     <span class="switch__track" aria-hidden="true"></span>
-    <span class="switch__text">${label}${hint ? `<small>${hint}</small>` : ""}</span>
+    <span class="switch__text">${label}${hint ? html`<small>${hint}</small>` : nothing}</span>
   </label>`;
 
 /** "45m", "1h", "1h 20m". */
@@ -152,29 +189,30 @@ export function dayLabel(at, dated = false) {
   return dated ? new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "Earlier";
 }
 
-// ---------- rendering ----------
+/** Buttons waiting for a second click, by key → their label meanwhile ("Click again to …"). */
+export const armed = new Map();
 
-/** Writes markup only when it changed, so a re-render with nothing new doesn't disturb the page. */
-const written = new WeakMap();
-export function setHtml(el, html) {
-  if (written.get(el) === html) return;
-  written.set(el, html);
-  el.innerHTML = html;
+/** Click once to arm a button that can't be taken back, again within 4 seconds to do it. `redraw` re-renders the button. */
+export function confirmed(key, label, redraw) {
+  if (armed.has(key)) {
+    armed.delete(key);
+    return true;
+  }
+  armed.set(key, label);
+  redraw();
+  setTimeout(() => armed.delete(key) && redraw(), 4000);
+  return false;
 }
 
-/** Re-renders a region without losing keyboard focus, or what's being typed, inside it. */
-export function keepFocus(root, render) {
-  const active = root.contains(document.activeElement) ? document.activeElement : null;
-  const key = active?.dataset.focus;
-  const typed = key && active.matches("input:not([type=checkbox]), textarea") ? [active.value, active.selectionStart, active.selectionEnd] : null;
-  render();
-  const next = key && root.querySelector(`[data-focus="${CSS.escape(key)}"]`);
-  if (!next) return;
-  if (typed) {
-    next.value = typed[0];
-    next.setSelectionRange?.(typed[1], typed[2]);
+/** Any item from the last sync, by id. */
+export function findItem(id) {
+  const d = data();
+  if (!d) return null;
+  for (const key of ["reviews", "teamReviews", "reviewedOpen", "mine", "assigned", "mentions", "mentioning", "created", "triage", "merged"]) {
+    const item = d[key]?.items.find((i) => i.id === id);
+    if (item) return item;
   }
-  next.focus({ preventScroll: true });
+  return d.following?.find((i) => i.id === id) || null;
 }
 
 // ---------- feedback ----------

@@ -2,21 +2,23 @@
 // whenever storage changes (the background worker writes sync results there).
 
 import { ANSWERS } from "../bob.js";
-import { dayKey, loadDay, normalizeSettings, saveSettings, storage, timeAgo } from "../core.js";
+import { currentCache, dayKey, loadDay, normalizeSettings, saveSettings, storage } from "../core.js";
 import { reposReady } from "../repos.js";
-import { bindBobEffects, bindBobSheet, bobActions, hasMinimised, markTriggers, openFromTrigger, submitBobForm } from "./bob.js";
+import { bindBobEffects, bindBobSheet, bobActions, hasMinimised, markTriggers, openFromTrigger, renderBob, submitBobForm } from "./bob.js";
 import { bindActivity, headerActions, maybeSync, renderActivity, renderMasthead, renderRepos, renderTools, requestSync } from "./header.js";
 import { icon } from "./icons.js";
+import { render } from "./lit.js";
 import { bindEditor, editorActions } from "./repo-editor.js";
+import { reviewActions } from "./review.js";
 import { bindSearch, focusSearch } from "./search.js";
 import { bindTooltips } from "./tooltip.js";
 import { applyTheme, bindSettings, checkBob, connect, onSettingsChange, openSettings, renderSettings, settingsActions } from "./settings.js";
 import { renderToday, toggleTodo, todayActions, addTodos } from "./today.js";
-import { $, $$, agoText, connected, state, toast } from "./ui.js";
+import { $, $$, connected, state, toast } from "./ui.js";
 import { bindWork, moveInList, renderWork, selectTab, workActions } from "./work.js";
 
 /** Every `data-action` on the page, by name. */
-const actions = { ...headerActions, ...workActions, ...todayActions, ...settingsActions, ...bobActions, ...editorActions };
+const actions = { ...headerActions, ...workActions, ...todayActions, ...settingsActions, ...bobActions, ...editorActions, ...reviewActions };
 
 export function renderAll() {
   renderMasthead();
@@ -51,7 +53,6 @@ async function onSubmit(e) {
   if (name === "todo" && value) {
     form.reset();
     await addTodos([value]);
-    $('[data-focus="todo-input"]').focus();
   }
   if (name === "bob-key" && value) {
     state.settings = await saveSettings({ bobKey: value });
@@ -59,7 +60,7 @@ async function onSubmit(e) {
     renderSettings();
     checkBob();
   }
-  if (name.startsWith("bob-")) submitBobForm(name, value);
+  if (name.startsWith("bob-")) submitBobForm(name, value, form);
 }
 
 function onChange(e) {
@@ -74,8 +75,6 @@ function onKey(e) {
     e.preventDefault();
     return focusSearch();
   }
-  // Enter in a repo menu's version field opens that version.
-  if (e.key === "Enter" && e.target.matches(".menu__version")) return actions["open-version"](e.target);
   // Arrow keys move between work tabs, and between rows.
   if (e.target.matches("[role=tab]") && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
     const tabs = $$("[role=tab]");
@@ -96,9 +95,11 @@ function onKey(e) {
   else if (key === "j") moveInList(1);
   else if (key === "k") moveInList(-1);
   else if (key === "s") document.activeElement.closest("#work .item")?.querySelector("[data-action=snooze-menu]")?.click();
+  else if (key === "b") document.activeElement.closest("#work .item")?.querySelector("[data-action=bob-item]")?.click();
+  else if (key === "e") document.activeElement.closest("#work .item")?.querySelector(".item__cta:not(:disabled)")?.click();
   else if (key === "r") requestSync(true);
   else if (key === "a") $("#activity").togglePopover();
-  else if (/^[1-4]$/.test(key) && connected()) selectTab(["focus", "issues", "prs", "following"][key - 1], true);
+  else if (/^[1-3]$/.test(key) && connected()) selectTab(["focus", "issues", "prs"][key - 1], true);
 }
 
 // ---------- state from storage ----------
@@ -112,15 +113,17 @@ function onStorage(changes) {
     const theme = state.settings.theme;
     state.settings = normalizeSettings(value("settings", {}));
     if (state.settings.theme !== theme) applyTheme();
-    if ($("#settings").open && !$("#settings").contains(document.activeElement)) renderSettings();
+    // Not while a text field in Settings has focus: a meeting's title, say, is only saved on change, and
+    // re-rendering would put the saved value back under the typing.
+    const typing = document.activeElement?.matches?.('#settings input:not([type="checkbox"]), #settings textarea');
+    if ($("#settings").open && !typing) renderSettings();
   }
-  if (changes.cache) state.cache = value("cache", null);
+  if (changes.cache) state.cache = currentCache(value("cache", null));
   if (changes.status) state.status = value("status", {});
   if (changes.activity) state.activity = value("activity", []);
   if (changes.activitySeenAt) state.seenAt = value("activitySeenAt", null);
   if (changes.activityClearedAt) state.clearedAt = value("activityClearedAt", null);
   if (changes.bugHunts) state.bugHunts = value("bugHunts", []);
-  if (changes.followHidden) state.followHidden = value("followHidden", {});
   if (changes.snoozedUntilChange) state.untilChange = value("snoozedUntilChange", {});
   if (changes[ANSWERS]) state.answered = new Set(Object.keys(value(ANSWERS, {})));
   if (changes[dayKey()]) state.day = { todos: [], snoozed: {}, ...value(dayKey(), {}) };
@@ -137,36 +140,33 @@ async function load() {
   const saved = await storage.get(null);
   Object.assign(state, {
     settings: normalizeSettings(saved.settings),
-    cache: saved.cache || null,
+    cache: currentCache(saved.cache),
     status: saved.status || {},
     activity: saved.activity || [],
     seenAt: saved.activitySeenAt || null,
     clearedAt: saved.activityClearedAt || null,
     huntState: saved.huntState || {},
     bugHunts: saved.bugHunts || [],
-    followHidden: saved.followHidden || {},
     untilChange: saved.snoozedUntilChange || {},
     answered: new Set(Object.keys(saved[ANSWERS] || {})),
     day: await loadDay(),
   });
 }
 
-/** Every 10 seconds: the clock, relative times and meetings. At midnight, a new day of to-dos. */
+/** Every 10 seconds: the clock, relative times and meetings (only what changed is redrawn). At midnight, a new day of to-dos. */
 let today = dayKey();
 async function tick() {
   if (dayKey() !== today) {
     today = dayKey();
     state.day = await loadDay();
-    return renderAll();
   }
-  renderMasthead();
-  $$("[data-at]").forEach((el) => (el.textContent = timeAgo(el.dataset.at)));
-  $$("[data-ago]").forEach((el) => (el.textContent = agoText(el.dataset.ago)));
-  if (!$("#today").contains(document.activeElement)) renderToday();
+  renderAll();
+  if ($("#activity:popover-open")) renderActivity();
+  if ($("#ai").open) renderBob();
 }
 
 async function start() {
-  $$("[data-icon]").forEach((el) => (el.innerHTML = icon(el.dataset.icon, 18)));
+  $$("[data-icon]").forEach((el) => render(icon(el.dataset.icon, 18), el));
   await reposReady;
   await load();
   applyTheme();

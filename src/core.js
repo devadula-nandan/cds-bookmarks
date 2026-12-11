@@ -8,7 +8,7 @@ export const storage = chrome.storage.local;
 export const esc = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+export const uid = () => crypto.randomUUID();
 
 export const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
 
@@ -16,7 +16,17 @@ export const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : m
 export const apiUrl = (host, path) => (host === "github.com" ? `https://api.github.com${path}` : `https://${host}/api/${path === "/graphql" ? "graphql" : `v3${path}`}`);
 
 /** A new classic token with the scopes the dashboard needs, on that host. */
-export const tokenUrl = (host = "github.com") => `https://${host}/settings/tokens/new?scopes=repo,notifications,read:org&description=Dev%20Dashboard`;
+export const tokenUrl = (host = "github.com") => `https://${host}/settings/tokens/new?scopes=repo,notifications,read:org,read:project&description=Dev%20Dashboard`;
+
+/**
+ * The shape of the synced data (`cache`). Bumped when it changes: data synced by an older version is
+ * dropped rather than read in the wrong shape, and the next sync, a few seconds later, fills it again.
+ */
+export const CACHE_VERSION = 2;
+export const currentCache = (cache) => (cache?.version === CACHE_VERSION ? cache : null);
+
+/** "github.ibm.com" for any link on that host: which account an item belongs to. */
+export const hostOf = (url) => new URL(url).host;
 
 /** "carbon" for "carbon-design-system/carbon". */
 export const repoShort = (slug) => String(slug || "").split("/").pop();
@@ -69,8 +79,9 @@ export const NOTIFY_LABELS = {
   ciFailed: "CI fails on my PR",
   ciPassed: "CI passes on my PR",
   changesRequested: "Changes requested",
-  approved: "My PR is approved",
+  approved: "Approvals on my PRs",
   merged: "My PR is merged",
+  mergeQueue: "My PR leaves the merge queue",
   conflict: "Merge conflicts",
   mentioned: "Mentions",
   assigned: "Assignments",
@@ -91,19 +102,28 @@ export function defaultSettings() {
     accounts: {},
     theme: "system",
     pollMinutes: 3,
-    includeTeamReviews: false,
+    includeTeamReviews: true,
     staleReviewDays: 2,
     notifications: true,
     notifyOn: Object.fromEntries(Object.keys(NOTIFY_LABELS).map((k) => [k, !OFF_BY_DEFAULT.includes(k)])),
-    disabledRepos: [],
+    // Only Carbon is on until you switch the others on in Settings → Repositories.
+    disabledRepos: ["carbon-design-system-carbon-ai-chat", "carbon-design-system-carbon-labs", "carbon-design-system-carbon-charts"],
     ai: false,
     bobKey: "",
     homeDir: "",
     bugHunt: false,
     bugHuntTime: "09:00",
-    meetings: [{ id: "standup", title: "Daily standup", time: "10:00", minutes: 15, days: [1, 2, 3, 4, 5] }],
+    meetings: [
+      { id: "login", title: "Log in", time: "09:00", minutes: 5, days: [1, 2, 3, 4, 5] },
+      { id: "lunch", title: "Lunch", time: "12:30", minutes: 30, days: [1, 2, 3, 4, 5] },
+      { id: "standup", title: "Daily standup", time: "15:30", minutes: 30, days: [1, 2, 3, 4, 5] },
+      { id: "logout", title: "Log out", time: "16:55", minutes: 5, days: [1, 2, 3, 4, 5] },
+    ],
   };
 }
+
+// Repo IDs from before an ID came from the repo, as switched-off repos were saved then.
+const OLD_REPO_IDS = { cds: "carbon-design-system-carbon", c4ai: "carbon-design-system-carbon-ai-chat", labs: "carbon-design-system-carbon-labs", charts: "carbon-design-system-carbon-charts" };
 
 /** Saved settings filled in with defaults for anything missing. */
 export function normalizeSettings(saved = {}) {
@@ -111,7 +131,8 @@ export function normalizeSettings(saved = {}) {
   // Before GitHub Enterprise support there was one github.com token.
   const { token, login, tokenScopes, ...rest } = saved;
   const accounts = saved.accounts || (token ? { "github.com": { token, login, scopes: tokenScopes } } : {});
-  return { ...base, ...rest, accounts, notifyOn: { ...base.notifyOn, ...saved.notifyOn } };
+  const disabledRepos = (rest.disabledRepos || base.disabledRepos).map((id) => OLD_REPO_IDS[id] || id);
+  return { ...base, ...rest, accounts, disabledRepos, notifyOn: { ...base.notifyOn, ...saved.notifyOn } };
 }
 
 /** Hosts with a token, e.g. ["github.com", "github.ibm.com"]. */

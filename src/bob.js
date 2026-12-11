@@ -5,6 +5,8 @@
 import { ageDays, fmtTime, itemRef, logins, parseTime, previousWorkday, storage, todayKey, uid } from "./core.js";
 import { prState } from "./insights.js";
 import { repoName } from "./repos.js";
+import { jsonrepair } from "./vendor/jsonrepair/regular/jsonrepair.js";
+import { Lexer } from "./vendor/marked.esm.js";
 
 export class BobError extends Error {
   constructor(message, code = "failed", log = null) {
@@ -58,11 +60,13 @@ export async function bobStatus() {
 
 /**
  * Asks Bob, with no turn or time limit (`signal` cancels). `workspace` runs it in a local clone.
+ * Bob can't edit files unless `edit` is set: it reads issues, PRs and threads other people wrote, and
+ * most answers are briefs and drafts. `maxCost` stops it at that much Bob usage (the daily hunt).
  * Returns `{ text, log }`, where `log` is Bob Shell's whole transcript.
  */
-export async function askBob(prompt, settings, { signal, workspace } = {}) {
+export async function askBob(prompt, settings, { signal, workspace, edit = false, maxCost } = {}) {
   if (!settings.bobKey) throw new BobError("Add your Bob API key in Settings → Bob.", "nokey");
-  const reply = await call({ type: "ask", prompt, key: settings.bobKey, workspace }, signal);
+  const reply = await call({ type: "ask", prompt, key: settings.bobKey, workspace, readOnly: !edit, maxCost }, signal);
   return { text: reply.text, log: reply.log };
 }
 
@@ -71,6 +75,39 @@ export const gitInfo = (path) => call({ type: "git-info", path });
 /** Fetches the latest main of `slug` into the bug hunter's own worktree of the clone at `path`. */
 export const huntCheckout = (path, slug, host) => call({ type: "hunt-checkout", path, slug, host });
 
+// ---------- JSON in Bob's replies ----------
+
+/** JSON text → a value, forgiving what models often get wrong (trailing commas, comments, single quotes, smart quotes). */
+function parseLoose(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    try {
+      return JSON.parse(jsonrepair(text));
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** The last ```json block in a reply, parsed, and the reply before it. `json` is null when there's no such block. */
+export function jsonBlock(text) {
+  text = String(text || "");
+  const block = Lexer.lex(text).filter((t) => t.type === "code" && /^json$/i.test(t.lang || "")).at(-1);
+  const json = block && parseLoose(block.text);
+  if (!json) return { json: null, before: text.trim() };
+  return { json, before: text.slice(0, text.lastIndexOf(block.raw)).trim() };
+}
+
+/** A reply that is a JSON object, fenced or bare (possibly with a line of prose around it), parsed; or null. */
+export function jsonReply(text) {
+  const { json } = jsonBlock(text);
+  if (json) return json;
+  text = String(text || "");
+  const start = text.indexOf("{");
+  return start < 0 ? null : parseLoose(text.slice(start, text.lastIndexOf("}") + 1));
+}
+
 // ---------- saved answers ----------
 // Opening answers are kept, so asking again (or reopening) is instant. The page marks rows that have one.
 
@@ -78,6 +115,15 @@ export const ANSWERS = "aiCache";
 
 export async function savedAnswer(key) {
   return key ? (await storage.get(ANSWERS))[ANSWERS]?.[key] || null : null;
+}
+
+/** The newest answer saved under `prefix`: one about an earlier version of the same item. */
+export async function earlierAnswer(prefix) {
+  const all = (await storage.get(ANSWERS))[ANSWERS] || {};
+  return Object.entries(all)
+    .filter(([k]) => k.startsWith(prefix))
+    .map(([, v]) => v)
+    .sort((a, b) => b.at.localeCompare(a.at))[0] || null;
 }
 
 export async function saveAnswer(key, entry) {
@@ -98,13 +144,17 @@ const SLACK = 'Format for Slack, not Markdown: *bold*, `code`, "• " bullets, l
 
 /** The kind of help each work row gets, with its button label and question. */
 export const MODES = {
-  review: { label: "Review brief", verb: "Brief me on this review", ask: "I've been asked to review this pull request. Give me a review brief: what it does, where to look, possible issues, and up to 3 comments I could leave." },
+  review: {
+    label: "Review brief",
+    verb: "Brief me on this review",
+    ask: 'I\'ve been asked to review this pull request. Give me a review brief under these headings: "### What it does" (two or three sentences), "### Where to look" (the files and lines that matter most, each as a link to its path in the repo like [Button.tsx:42](packages/react/src/components/Button/Button.tsx#L42), with why), "### Possible issues" (bullets, or "None found"), and "### Comments to leave" (up to 3, each a link to its file and line, then the comment as a > quote, ready to paste).',
+  },
   ci: { label: "Why CI is failing", verb: "Explain the CI failure", ask: "CI is failing on my pull request. Find the failing checks and their logs, then tell me the likely cause, how to fix it, and whether it looks flaky." },
   main: { label: "Why main is failing", verb: "Explain why main is failing", ask: "The default branch is failing at this commit. Find the failing checks and their logs, then tell me the likely cause, whether it blocks other PRs, the next step, and whether it looks flaky." },
   changes: { label: "Requested changes", verb: "Turn review feedback into a checklist", ask: 'Reviewers requested changes on my pull request. Turn their unresolved feedback into a "- [ ] " checklist, one task per request with the file:line and reviewer, then list comments that need a reply.' },
   conflict: { label: "Resolve the conflict", verb: "Help me resolve the conflict", ask: "My pull request has a merge conflict. Tell me which files likely conflict and give the commands to rebase onto the latest base branch and push safely." },
   ready: { label: "Merge message", verb: "Write the squash-merge message", ask: "My pull request is approved and green. Write the squash-merge commit message in Conventional Commits format, in a single code block." },
-  nudge: { label: "Nudge reviewers", verb: "Draft a nudge for reviewers", ask: "Nobody has reviewed my pull request yet. Draft a short, friendly Slack message asking for a review, and suggest who might review it." },
+  nudge: { label: "Nudge reviewers", verb: "Draft a nudge for reviewers", ask: "My pull request needs another review. Draft a short, friendly Slack message asking for one, and suggest who might review it." },
   mention: { label: "What they need", verb: "What do they need from me?", ask: "Someone mentioned me here. Tell me what they need, the context, and a short reply I could post." },
   issue: { label: "Issue plan", verb: "Summarize and plan this issue", ask: 'This issue is on my plate. Summarize it, give a "- [ ] " plan of 3–6 steps, and list open questions.' },
   summary: { label: "PR summary", verb: "Summarize where this PR stands", ask: "Summarize where this pull request stands, what's left before it can merge, and my next action." },
@@ -114,6 +164,7 @@ export const MODES = {
 export function modeFor(item = {}, kind) {
   if (kind === "main") return "main";
   if (kind === "review" || kind === "recheck") return "review";
+  if (kind === "stalePr" || kind === "staleReview") return "summary";
   if (kind === "mention" || kind === "reply") return "mention";
   if (kind === "ciFailed") return "ci";
   if (["changes", "conflict", "ready", "nudge"].includes(kind)) return kind;
@@ -121,14 +172,21 @@ export function modeFor(item = {}, kind) {
   const state = prState(item);
   if (state === "ciFailed") return "ci";
   if (["changes", "conflict", "ready"].includes(state)) return state;
-  return state === "waiting" && ageDays(item.createdAt) >= 3 ? "nudge" : "summary";
+  return (state === "waiting" && ageDays(item.readyAt || item.createdAt) >= 3) || state === "oneMore" ? "nudge" : "summary";
 }
 
-/** Where a row's answer is saved. Any update to the item makes a new key, so a stale answer isn't reused. */
+// Answers about the code are good until the next commit; the rest (mentions, feedback) until any update.
+const BY_COMMIT = ["review", "ci", "conflict", "ready"];
+
+/** Where a row's answer is saved: per commit or per update, so an out-of-date answer isn't offered as current. */
 export function answerKey({ item, kind, task }) {
   const mode = modeFor(item, kind);
-  return mode === "main" ? task.key : `${mode}:${item.id}:${item.updatedAt}`;
+  if (mode === "main") return task.key;
+  return `${answerPrefix({ item, kind })}${BY_COMMIT.includes(mode) && item.lastCommitAt ? item.lastCommitAt : item.updatedAt}`;
 }
+
+/** What every version of a row's answer shares, to find one about an earlier version. */
+export const answerPrefix = ({ item, kind }) => `${modeFor(item, kind)}:${item.id}:`;
 
 export function itemPrompt({ item, kind, task }) {
   const mode = modeFor(item, kind);
@@ -188,8 +246,9 @@ export function catchUpPrompt(entries) {
   return `Catch me up on this GitHub activity (newest first), in under 10 lines: **Needs me** — what I should act on, most urgent first, with links; then **FYI** — the rest, grouped.\n\n${lines.join("\n")}\n\n${HOW}`;
 }
 
-export function triagePrompt(settings, repos) {
-  return `${me(settings)}. Help me triage the open issues labelled "status: needs triage 🕵️‍♀️" in ${repoList(repos)}.
+export function triagePrompt(settings, issues) {
+  return `${me(settings)}. Help me triage these open issues, waiting for triage (labelled for it, or in Triage on the repo's board):
+${issues.map((i) => i.url).join("\n")}
 Use gh to read each issue and its comments, look for duplicates and linked PRs, check whether it's already fixed, and read the code to confirm bugs.
 For each issue, one bullet: the link, a one-line summary, then **type** (bug, feature, docs, question), **package**, **severity** (sev 1–4 for bugs), and "ready" or what to ask the reporter. Flag duplicates. End with **Pick up** — the one or two I could fix quickly.
 ${HOW}`;
@@ -211,15 +270,35 @@ Reply with only the query on one line.
 Request: ${request}`;
 }
 
+/**
+ * A bug report without its reproduction steps, which the issue form has a field of its own for: a
+ * "Steps to reproduce" section, or a paragraph starting "To reproduce" and what follows it, up to the
+ * next bold section label ("**Suggested fix:**") or heading.
+ */
+export function withoutSteps(markdown) {
+  let skipping = false;
+  return Lexer.lex(String(markdown || ""))
+    .filter((t) => {
+      const text = t.type === "paragraph" || t.type === "heading" ? t.text.trim() : "";
+      if (/^(\*\*)?\s*(steps to reproduce|to reproduce|how to reproduce|reproduction)\b/i.test(text)) skipping = true;
+      else if (skipping && (t.type === "heading" || /^\*\*[^*]+\*\*/.test(text))) skipping = false;
+      return !skipping;
+    })
+    .map((t) => t.raw)
+    .join("")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /** Fills the repo's GitHub bug report form for a bug-of-the-day report. The reply is JSON: field id → value. */
 export function issueFormPrompt(report) {
   return `Fill in ${report.repo}'s GitHub bug report form for the bug below. You're in a clone of it: read the form at .github/ISSUE_TEMPLATE/BUG_REPORT.yaml (or fetch it with gh if it isn't there).
 Reply with only one JSON object mapping each field's id to its value, and nothing else:
-- Dropdowns: exactly one of that field's options, character for character (YAML folds long options onto one line with single spaces). For multi-select dropdowns, join several options with ", ".
+- Dropdowns: GitHub can't fill these in from a link, so put them under a "pick" key instead: an object mapping each dropdown's label to your choice, shortened to the option's opening words (like "Medium (Severity 3)"). For multi-select dropdowns, join several with ", ".
 - The package version: the "version" in that package's package.json here.
 - Browser: the browsers the bug affects (all of them if it isn't browser-specific).
 - The reproduction link: a public Storybook or StackBlitz URL where the bug shows, such as the component's story on the repo's deployed Storybook.
-- Steps to reproduce: a short numbered Markdown list.
+- Steps to reproduce: only the steps, as a short numbered Markdown list (open the story or page, set the controls, do this, see that), with no explanation; the description has that.
 - Severity: from how much the bug blocks a user.
 - Project name: "Carbon Design System".
 - Leave out the title and description (they're filled in already), checkboxes, and anything you can't fill.

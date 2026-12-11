@@ -7,10 +7,12 @@ import {
   MODES,
   TEST_PROMPT,
   answerKey,
+  answerPrefix,
   askBob,
   askPrompt,
   catchUpPrompt,
   cleanQuery,
+  earlierAnswer,
   findPrompt,
   followUpPrompt,
   itemPrompt,
@@ -26,13 +28,15 @@ import {
   todaysAnswer,
   triagePrompt,
 } from "../bob.js";
-import { esc, itemRef, plural, uid } from "../core.js";
+import { itemRef, plural, uid } from "../core.js";
 import { enabledRepos, repoBySlug } from "../repos.js";
 import { todaysMeetings } from "../sync.js";
 import { icon } from "./icons.js";
+import { html, live, nothing, render, unsafeHTML } from "./lit.js";
 import { checklist, markdown } from "./markdown.js";
+import { bindReview, diffLinks, reviewFacts, reviewForm } from "./review.js";
 import { addTodos } from "./today.js";
-import { $, $$, activityList, agoText, bobTargets, copyText, data, go, keepFocus, searchUrl, state, toast } from "./ui.js";
+import { $, $$, activityList, agoText, bobTargets, copyText, data, go, searchUrl, state, toast } from "./ui.js";
 
 // Each answer has a "Bob Shell log" toggle with Bob's full transcript. Comment out the next line to remove them all.
 let SHOW_LOGS = false;
@@ -50,10 +54,15 @@ let timer = 0;
  *   title, subtitle, url        the sheet's heading
  *   prompt, opts                what Bob gets (opts.workspace: run in that local clone)
  *   key                         where the answer is saved, so asking again is instant
+ *   keyPrefix                   what keys for earlier versions of the same item start with: one is shown, marked out of date
  *   trigger, fallback           selectors for the button that shows this session's status (fallback: its tab)
  *   format                      "edit", "reply" or "query": the answer is a draft to edit and revise
  *   input                       ask for text first (the Slack thread); spec.makePrompt(text) builds the prompt
- *   answer, extra, regenerate   a ready-made answer (bug reports), markup under it, and whether Regenerate shows
+ *   answer, extra, regenerate   a ready-made answer (bug reports), a function for what goes under it, and whether Regenerate shows
+ *   thread                      the follow-ups saved with a ready-made answer, shown after it
+ *   followUp, answered          a follow-up's prompt from (turns so far, question), and a callback once it's answered (to save it)
+ *   head                        a function for what goes under the title (a PR's facts)
+ *   files, transform            where links to files in the repo go, and a reshaping of the answer (see markdown())
  */
 export async function openBob(spec, { fresh = false } = {}) {
   // Asking again for something minimised brings it back instead of starting over.
@@ -62,13 +71,15 @@ export async function openBob(spec, { fresh = false } = {}) {
   const s = { id: uid(), spec, prompt: spec.prompt, turns: [], revisions: [], minimised: true };
   sessions.push(s);
   if (spec.answer && !fresh) {
-    s.turns.push({ role: "bob", ...spec.answer });
+    s.turns.push({ role: "bob", ...spec.answer }, ...(spec.thread || []));
     return show(s);
   }
   if (spec.input && !spec.text) return show(s);
-  const saved = !fresh && (await savedAnswer(spec.key));
+  const exact = !fresh && (await savedAnswer(spec.key));
+  // An answer about an earlier commit beats starting over: it's shown marked out of date, with Regenerate.
+  const saved = exact || (!fresh && spec.keyPrefix && (await earlierAnswer(spec.keyPrefix)));
   if (saved) {
-    s.turns.push({ role: "bob", text: saved.text, log: saved.log, at: saved.at, label: "Saved answer" });
+    s.turns.push({ role: "bob", text: saved.text, log: saved.log, at: saved.at, label: exact ? "Saved answer" : "Answered", outdated: !exact });
     return show(s);
   }
   // Started from inside the sheet (Try again): stay in view.
@@ -82,7 +93,7 @@ function show(s) {
   s.minimised = false;
   s.toast?.remove();
   if (!sheet().open) sheet().showModal();
-  render();
+  renderBob();
 }
 
 /** The sheet stops showing `s`: kept minimised while it works, otherwise closed. */
@@ -113,7 +124,13 @@ async function run(s, question) {
   if (question) s.turns.push({ role: "user", text: question });
   paint(s);
   try {
-    const prompt = !question ? s.prompt : draft ? revisePrompt(s.prompt, draftText(s), question) : followUpPrompt(s.prompt, s.turns.slice(0, -1), question);
+    const prompt = !question
+      ? s.prompt
+      : s.spec.followUp
+        ? s.spec.followUp(s.turns.slice(0, -1), question)
+        : draft
+          ? revisePrompt(s.prompt, draftText(s), question)
+          : followUpPrompt(s.prompt, s.turns.slice(0, -1), question);
     const { text, log } = await askBob(prompt, state.settings, { ...s.spec.opts, signal: controller.signal });
     const at = new Date().toISOString();
     if (draft && question) {
@@ -122,6 +139,7 @@ async function run(s, question) {
       s.revisions.push({ ask: question, text: draft.text, draft: draft.draft });
       Object.assign(draft, { text, log, at, label: "Revised", draft: undefined });
     } else s.turns.push({ role: "bob", text, log, at });
+    if (question) s.spec.answered?.(s.turns);
     if (!question || draft) saveAnswer(s.spec.key, { text: firstAnswer(s).text, log: SHOW_LOGS ? log : undefined });
   } catch (err) {
     if (err.code !== "cancelled") s.error = err;
@@ -134,7 +152,7 @@ async function run(s, question) {
   if (s.minimised) s.toast = toast(s.error ? `Bob couldn't finish “${s.spec.title}”` : `“${s.spec.title}” is ready`, s.error ? "error" : "success", { label: "Open", run: () => show(s) });
 }
 
-const paint = (s) => (s === shown ? render() : markTriggers());
+const paint = (s) => (s === shown ? renderBob() : markTriggers());
 const firstAnswer = (s) => s.turns.find((t) => t.role === "bob");
 const isDraft = (s) => ["edit", "reply", "query"].includes(s.spec.format);
 
@@ -174,18 +192,29 @@ export function openFromTrigger(el) {
 
 // ---------- the sheet ----------
 
-const logToggle = (log) => (SHOW_LOGS && log ? `<details class="bob__log"><summary>${icon("code", 14)}Bob Shell log <span>${plural(log.split("\n").length, "line")}</span></summary><pre>${esc(log)}</pre></details>` : "");
+const logToggle = (log) => (SHOW_LOGS && log ? html`<details class="bob__log"><summary>${icon("code", 14)}Bob Shell log <span>${plural(log.split("\n").length, "line")}</span></summary><pre>${log}</pre></details>` : nothing);
 
-function answerHtml(s, turn) {
-  if (turn !== firstAnswer(s) || !isDraft(s)) return `<div class="bob__answer">${markdown(turn.text)}</div>`;
-  const last = s.revisions.at(-1);
-  const undo = last ? `<p class="bob__revised">${icon("sparkle", 14)}<span>Revised: “${esc(last.ask)}”</span><button class="btn btn--ghost btn--sm" data-action="bob-undo">Undo</button></p>` : "";
-  if (s.spec.format === "query")
-    return `${undo}<form class="field-row" data-form="bob-query"><input class="input mono" name="q" value="${esc(draftText(s))}" aria-label="GitHub search query" data-focus="bob-draft" spellcheck="false"><button class="btn btn--primary" type="submit">Search GitHub</button></form>`;
-  return `${undo}<textarea class="input bob__edit" rows="11" aria-label="Draft, editable" data-focus="bob-draft">${esc(draftText(s))}</textarea>`;
+/** Markdown → sanitized HTML, kept per answer so a re-render doesn't parse it again. */
+const rendered = new WeakMap();
+function answerMarkup(s, turn) {
+  if (rendered.get(turn)?.text !== turn.text) rendered.set(turn, { text: turn.text, html: unsafeHTML(markdown(turn.text, { files: s.spec.files, transform: s.spec.transform })) });
+  return rendered.get(turn).html;
 }
 
-function render() {
+function answerView(s, turn) {
+  const outdated = turn.outdated ? html`<p class="bob__revised">${icon("refresh", 14)}<span>Written before the latest changes. Regenerate for an up-to-date answer.</span></p>` : nothing;
+  if (turn !== firstAnswer(s) || !isDraft(s)) return html`${outdated}<div class="bob__answer">${answerMarkup(s, turn)}</div>`;
+  const last = s.revisions.at(-1);
+  const undo = last ? html`<p class="bob__revised">${icon("sparkle", 14)}<span>Revised: “${last.ask}”</span><button class="btn btn--ghost btn--sm" data-action="bob-undo">Undo</button></p>` : nothing;
+  if (s.spec.format === "query")
+    return html`${undo}<form class="field-row" data-form="bob-query"><input class="input mono" name="q" .value=${live(draftText(s))} aria-label="GitHub search query" data-draft spellcheck="false"><button class="btn btn--primary" type="submit">Search GitHub</button></form>`;
+  return html`${undo}<textarea class="input bob__edit" rows="11" aria-label="Draft, editable" data-draft .value=${live(draftText(s))}></textarea>`;
+}
+
+const ERROR_TITLES = { missing: "Bob helper not found", license: "Accept Bob Shell's license", nokey: "Bob API key problem", cancelled: "Stopped" };
+
+/** Draws the session in the sheet. While Bob works, it redraws every second (`ticking`) for the elapsed time. */
+export function renderBob(ticking = false) {
   const s = shown;
   if (!s) return;
   const { spec, turns, error } = s;
@@ -196,56 +225,59 @@ function render() {
 
   const input =
     spec.input && !spec.text
-      ? `<form class="bob__input" data-form="bob-input">
-           <label class="field"><span>${esc(spec.input.label)}</span><textarea class="input bob__edit" name="text" rows="12" placeholder="${esc(spec.input.placeholder)}" data-focus="bob-input" required></textarea></label>
-           <div class="bob__input-foot"><p class="hint">${spec.input.hint}</p><button class="btn btn--primary" type="submit">${icon("sparkle", 16)}${esc(spec.input.submit)}</button></div>
-         </form>`
-      : "";
-  const thread = turns
-    .map((t) => `<div class="bob__turn">${t.role === "user" ? `<p class="bob__q">${esc(t.text)}</p>` : answerHtml(s, t) + logToggle(t.log) + (t === first && spec.extra ? spec.extra : "")}</div>`)
-    .join("");
+      ? html`<form class="bob__input" data-form="bob-input">
+          <label class="field"><span>${spec.input.label}</span><textarea class="input bob__edit" name="text" rows="12" placeholder=${spec.input.placeholder} required></textarea></label>
+          <div class="bob__input-foot"><p class="hint">${spec.input.hint}</p><button class="btn btn--primary" type="submit">${icon("sparkle", 16)}${spec.input.submit}</button></div>
+        </form>`
+      : nothing;
+  const thread = turns.map(
+    (t) => html`<div class="bob__turn">${t.role === "user" ? html`<p class="bob__q">${t.text}</p>` : html`${answerView(s, t)}${logToggle(t.log)}${t === first && spec.extra ? spec.extra() : nothing}`}</div>`
+  );
   const waiting = loading
-    ? `<div class="bob__loading bob-shimmer" role="status"><span class="bob__spinner"></span><span>Bob is working…</span><span class="bob__elapsed mono">${Math.round((Date.now() - s.since) / 1000)}s</span><button class="btn btn--ghost btn--sm" data-action="bob-cancel">Cancel</button></div>`
-    : "";
-  const errorTitle = { missing: "Bob helper not found", license: "Accept Bob Shell's license", nokey: "Bob API key problem", cancelled: "Stopped" }[error?.code] || "Bob couldn't answer";
+    ? html`<div class="bob__loading bob-shimmer" role="status"><span class="bob__spinner"></span><span>Bob is working…</span><span class="bob__elapsed mono">${Math.round((Date.now() - s.since) / 1000)}s</span><button class="btn btn--ghost btn--sm" data-action="bob-cancel">Cancel</button></div>`
+    : nothing;
   const failure = error
-    ? `<div class="notice ${error.code === "cancelled" ? "" : "notice--error"}" role="alert">${icon("alert", 16)}<div class="notice__body">
-         <p class="notice__title">${errorTitle}</p>
-         <p class="notice__text">${esc(error.message)}</p>
-         <div class="notice__actions">${["nokey", "missing"].includes(error.code) ? `<button class="btn btn--primary btn--sm" data-action="settings" data-section="bob">Bob settings</button>` : ""}<button class="btn btn--sm" data-action="bob-retry">Try again</button></div>
-       </div></div>${logToggle(error.log)}`
-    : "";
+    ? html`<div class="notice ${error.code === "cancelled" ? "" : "notice--error"}" role="alert">${icon("alert", 16)}<div class="notice__body">
+          <p class="notice__title">${ERROR_TITLES[error.code] || "Bob couldn't answer"}</p>
+          <p class="notice__text">${error.message}</p>
+          <div class="notice__actions">${["nokey", "missing"].includes(error.code) ? html`<button class="btn btn--primary btn--sm" data-action="settings" data-section="bob">Bob settings</button>` : nothing}<button class="btn btn--sm" data-action="bob-retry">Try again</button></div>
+        </div></div>${logToggle(error.log)}`
+    : nothing;
   const tools = last
-    ? `<div class="bob__tools">
-         <button class="btn btn--ghost btn--sm" data-action="bob-copy">${icon("copy", 14)}Copy</button>
-         ${todos.length ? `<button class="btn btn--ghost btn--sm" data-action="bob-todos">${icon("plus", 14)}Add ${plural(todos.length, "to-do")}</button>` : ""}
-         ${spec.input ? `<button class="btn btn--ghost btn--sm" data-action="bob-new-thread" ${loading ? "disabled" : ""}>${icon("message", 14)}New thread</button>` : ""}
-         ${spec.regenerate === false ? "" : `<button class="btn btn--ghost btn--sm bob-btn" data-action="bob-regenerate" ${loading ? "disabled" : ""}>${icon("refresh", 14)}Regenerate</button>`}
-         <span class="bob__meta">${first.label || "Answered"} <span data-ago="${esc(first.at)}">${agoText(first.at)}</span></span>
-       </div>
-       <form class="bob__follow" data-form="bob-follow">
-         <input class="input" name="q" placeholder="${isDraft(s) ? "Ask for changes: shorter, friendlier, add the PR links…" : "Ask a follow-up"}" autocomplete="off" aria-label="Follow-up" data-focus="bob-follow" ${loading ? "disabled" : ""}>
-         <button class="icon-btn" type="submit" aria-label="Send" ${loading ? "disabled" : ""}>${icon("send", 16)}</button>
-       </form>`
-    : "";
+    ? html`<footer class="bob__foot">
+        <div class="bob__tools">
+          <button class="btn btn--ghost btn--sm" data-action="bob-copy">${icon("copy", 14)}Copy</button>
+          ${todos.length ? html`<button class="btn btn--ghost btn--sm" data-action="bob-todos">${icon("plus", 14)}Add ${plural(todos.length, "to-do")}</button>` : nothing}
+          ${spec.input ? html`<button class="btn btn--ghost btn--sm" data-action="bob-new-thread" ?disabled=${loading}>${icon("message", 14)}New thread</button>` : nothing}
+          ${spec.regenerate === false ? nothing : html`<button class="btn btn--ghost btn--sm bob-btn" data-action="bob-regenerate" ?disabled=${loading}>${icon("refresh", 14)}Regenerate</button>`}
+          <span class="bob__meta">${first.label || "Answered"} <span>${agoText(first.at)}</span></span>
+        </div>
+        <form class="bob__follow" data-form="bob-follow">
+          <input class="input" name="q" placeholder=${isDraft(s) ? "Ask for changes: shorter, friendlier, add the PR links…" : "Ask a follow-up"} autocomplete="off" aria-label="Follow-up" ?disabled=${loading}>
+          <button class="icon-btn" type="submit" aria-label="Send" ?disabled=${loading}>${icon("send", 16)}</button>
+        </form>
+      </footer>`
+    : nothing;
 
-  keepFocus(sheet(), () => {
-    sheet().innerHTML = `
+  render(
+    html`
       <header class="sheet__head bob__head">
         <span class="chip-icon tone-info ${loading ? "is-thinking" : ""}">${icon("sparkle", 20)}</span>
         <div class="bob__title">
-          <h2>${esc(spec.title)}</h2>
-          ${spec.subtitle ? (spec.url ? `<a class="bob__subtitle" href="${esc(spec.url)}" target="_blank">${esc(spec.subtitle)}</a>` : `<p class="bob__subtitle">${esc(spec.subtitle)}</p>`) : ""}
+          <h2>${spec.title}</h2>
+          ${spec.subtitle ? (spec.url ? html`<a class="bob__subtitle" href=${spec.url} target="_blank">${spec.subtitle}</a>` : html`<p class="bob__subtitle">${spec.subtitle}</p>`) : nothing}
         </div>
-        <button class="icon-btn" data-action="bob-hide" aria-label="${loading ? "Minimise" : "Close"}" data-tooltip="${loading ? "Minimise. Bob keeps working" : "Close"}">${icon(loading ? "minus" : "x", 18)}</button>
+        <button class="icon-btn" data-action="bob-hide" aria-label=${loading ? "Minimise" : "Close"} data-tooltip=${loading ? "Minimise. Bob keeps working" : "Close"}>${icon(loading ? "minus" : "x", 18)}</button>
       </header>
+      ${spec.head ? spec.head() : nothing}
       <div class="sheet__body bob__body">${input}${thread}${waiting}${failure}</div>
-      ${tools ? `<footer class="bob__foot">${tools}</footer>` : ""}`;
-  });
+      ${tools}`,
+    sheet()
+  );
+  if (ticking) return;
   if (loading) $(".bob__body").scrollTop = $(".bob__body").scrollHeight;
-
   clearInterval(timer);
-  if (loading) timer = setInterval(() => ($(".bob__elapsed") ? ($(".bob__elapsed").textContent = `${Math.round((Date.now() - s.since) / 1000)}s`) : null), 1000);
+  if (loading) timer = setInterval(() => renderBob(true), 1000);
   markTriggers();
 }
 
@@ -296,19 +328,23 @@ export function bindBobEffects() {
 /** Typing in a draft keeps the edits on its turn, so re-renders and revisions start from them. */
 export function bindBobSheet() {
   sheet().addEventListener("input", (e) => {
-    if (e.target.dataset.focus === "bob-draft" && shown) firstAnswer(shown).draft = e.target.value;
+    if (e.target.matches("[data-draft]") && shown) firstAnswer(shown).draft = e.target.value;
   });
   // Escape closes the dialog natively; tidy up the same way as the close button. The event arrives
   // late, so skip it if a session was shown again meanwhile.
   sheet().addEventListener("close", () => !sheet().open && hideSheet());
   sheet().addEventListener("click", (e) => e.target === sheet() && hideSheet());
+  bindReview(sheet());
 }
 
 /** Forms inside the sheet (main.js routes submits here). */
-export function submitBobForm(form, value) {
+export function submitBobForm(form, value, el) {
   const s = shown;
   if (!s || !value) return;
-  if (form === "bob-follow" && !s.controller) run(s, value);
+  if (form === "bob-follow" && !s.controller) {
+    el.reset();
+    run(s, value);
+  }
   if (form === "bob-query") go(searchUrl(value));
   if (form === "bob-input") {
     // The Slack thread is in: write the draft minimised, like any other Bob button.
@@ -326,13 +362,22 @@ const repoList = () => enabledRepos(state.settings);
 function bobItem(key) {
   const target = bobTargets.get(key);
   const subject = target.item || target.task;
+  const mode = modeFor(target.item, target.kind);
+  // A review brief shows the PR's facts, links files to its diff, and has a box to submit the review.
+  const review = mode === "review" && {
+    head: () => reviewFacts(subject.id),
+    files: diffLinks(subject.id),
+    extra: () => reviewForm(subject.id, renderBob),
+  };
   openBob({
-    title: MODES[modeFor(target.item, target.kind)].label,
+    title: MODES[mode].label,
     subtitle: `${target.item ? itemRef(subject) : target.task.ref} · ${subject.title}`,
     url: subject.url,
     trigger: `[data-action="bob-item"][data-key="${CSS.escape(key)}"]`,
     key: answerKey(target),
+    keyPrefix: target.item ? answerPrefix(target) : null,
     prompt: itemPrompt(target),
+    ...review,
   });
 }
 
@@ -386,7 +431,7 @@ function bobTriage() {
     trigger: '[data-action="bob-triage"]',
     fallback: "#tab-issues",
     key: todaysAnswer("triage"),
-    prompt: triagePrompt(state.settings, repoList()),
+    prompt: triagePrompt(state.settings, data().triage.items),
     opts: { workspace: clone },
   });
 }
@@ -423,7 +468,7 @@ export const bobActions = {
     const last = shown.revisions.pop();
     Object.assign(firstAnswer(shown), { text: last.text, draft: last.draft, label: "Answered" });
     saveAnswer(shown.spec.key, { text: last.text });
-    render();
+    renderBob();
   },
   "bob-copy": () => copyText(isDraft(shown) ? draftText(shown) : shown.turns.findLast((t) => t.role === "bob").text),
   "bob-todos": async () => {
@@ -435,6 +480,9 @@ export const bobActions = {
     const spec = { ...shown.spec, text: null };
     hideSheet();
     openBob(spec, { fresh: true });
+  },
+  "copy-quote": async (el) => {
+    if (await copyText(el.closest("[data-copy]").dataset.copy, null)) el.textContent = "Copied";
   },
   "copy-code": async (el) => {
     if (await copyText(el.closest(".code").querySelector("code").textContent, null)) el.textContent = "Copied";
