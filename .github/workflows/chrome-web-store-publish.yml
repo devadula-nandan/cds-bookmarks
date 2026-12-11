@@ -36,7 +36,7 @@ concurrency:
 
 env:
   ZIP_FILE: dist/dev-dashboard.zip
-  ITEM: publishers/PUBLISHER_ID/items/kkfeeieiijlklgllbahnppmefcfcahkm
+  ITEM: publishers/8bb29620-880c-42bf-b827-dbfd00074f20/items/kkfeeieiijlklgllbahnppmefcfcahkm
 
 jobs:
   publish:
