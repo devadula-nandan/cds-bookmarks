@@ -1,10 +1,9 @@
 // Talking to GitHub: one GraphQL query for the whole dashboard, the notifications inbox, and the few
 // changes the page makes for you (labels, auto-merge, re-runs, review requests, closing a PR).
+// Every call names its host: github.com or a GitHub Enterprise Server such as github.ibm.com.
 
-import { previousWorkday, todayKey } from "./core.js";
+import { apiUrl, previousWorkday, todayKey } from "./core.js";
 import { isBot } from "./insights.js";
-
-const API = "https://api.github.com";
 
 class GitHubError extends Error {
   constructor(message, status, sso = null) {
@@ -22,39 +21,40 @@ function expiry(header) {
   return at ? new Date(at).toISOString() : null;
 }
 
-async function request(path, token, init = {}) {
+async function request(host, path, token, init = {}) {
+  const url = apiUrl(host, path);
   let res;
   try {
-    res = await fetch(API + path, {
+    res = await fetch(url, {
       ...init,
       headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     });
   } catch {
-    throw new GitHubError("Couldn't reach api.github.com. Check your network, VPN or proxy.", 0);
+    throw new GitHubError(`Couldn't reach ${new URL(url).host}. Check your network, VPN or proxy.`, 0);
   }
   const header = res.headers.get("X-GitHub-SSO") || "";
-  const sso = header.match(/url=(\S+)/)?.[1] || (header.includes("required") ? "https://github.com/settings/tokens" : null);
+  const sso = header.match(/url=(\S+)/)?.[1] || (header.includes("required") ? `https://${host}/settings/tokens` : null);
   // Some changes answer with no body (204), or an empty one (re-runs).
   const text = await res.text();
   let json = null;
   try {
     json = text ? JSON.parse(text) : null;
   } catch {}
-  if (res.status === 401) throw new GitHubError("GitHub rejected the token (401). It may be expired, revoked, or for a different GitHub host.", 401);
-  if (!res.ok) throw new GitHubError(json?.message ? `GitHub said: ${json.message} (${res.status})` : `GitHub request failed (${res.status})`, res.status, sso);
+  if (res.status === 401) throw new GitHubError(`${host} rejected the token (401). It may be expired, revoked, or for a different GitHub host.`, 401);
+  if (!res.ok) throw new GitHubError(json?.message ? `${host} said: ${json.message} (${res.status})` : `${host} request failed (${res.status})`, res.status, sso);
   return { json, sso, scopes: res.headers.get("X-OAuth-Scopes"), expires: expiry(res.headers.get("GitHub-Authentication-Token-Expiration")) };
 }
 
 /** Returns `{ data, errors, sso, scopes, expires }`; `scopes` is null for fine-grained tokens. */
-async function graphql(token, query, variables = {}) {
-  const { json, sso, scopes, expires } = await request("/graphql", token, { method: "POST", body: JSON.stringify({ query, variables }) });
+async function graphql(host, token, query, variables = {}) {
+  const { json, sso, scopes, expires } = await request(host, "/graphql", token, { method: "POST", body: JSON.stringify({ query, variables }) });
   const errors = [...new Set((json.errors || []).map((e) => e.message))];
   if (errors.length && !json.data) throw new GitHubError(errors[0], 200, sso);
   return { data: json.data, errors, sso, scopes, expires };
 }
 
-export async function fetchViewer(token) {
-  const { data, scopes } = await graphql(token, "query { viewer { login name } }");
+export async function fetchViewer(host, token) {
+  const { data, scopes } = await graphql(host, token, "query { viewer { login name } }");
   return { ...data.viewer, scopes };
 }
 
@@ -311,7 +311,7 @@ function following(commented, eyed, watching) {
 // ---------- triage on the repos' boards ----------
 
 /** ["carbon-design-system", "39"] from a board link like github.com/orgs/carbon-design-system/projects/39/views/12. */
-const boardOf = (url) => url?.match(/github\.com\/orgs\/([^/]+)\/projects\/(\d+)/)?.slice(1);
+const boardOf = (url) => url?.match(/\/orgs\/([^/]+)\/projects\/(\d+)/)?.slice(1);
 
 const onBoard = (i, body) => `b${i}: organization(login: $org${i}) { projectV2(number: $n${i}) { ${body} } }`;
 
@@ -320,20 +320,20 @@ const onBoard = (i, body) => `b${i}: organization(login: $org${i}) { projectV2(n
  * A board's filter needs a status's exact name, so the first query reads each board's statuses and the
  * second asks for the items. Needs the token's `read:project` scope; without it this throws.
  */
-async function fetchBoardTriage(token, repos, ctx) {
+async function fetchBoardTriage(host, token, repos, ctx) {
   const boards = [...new Map(repos.map((r) => boardOf(r.board)).filter(Boolean).map(([org, n]) => [`${org}/${n}`, { org, n: Number(n) }])).values()];
   if (!boards.length) return [];
   const vars = (list) => Object.assign({}, ...list.map((b, i) => ({ [`org${i}`]: b.org, [`n${i}`]: b.n })));
   const params = (list, extra = "") => list.map((_, i) => `$org${i}: String!, $n${i}: Int!${extra && `, $${extra}${i}: String!`}`).join(", ");
   const statusField = 'field(name: "Status") { ... on ProjectV2SingleSelectField { options { name } } }';
-  const { data } = await graphql(token, `query(${params(boards)}) { ${boards.map((_, i) => onBoard(i, statusField)).join(" ")} }`, vars(boards));
+  const { data } = await graphql(host, token, `query(${params(boards)}) { ${boards.map((_, i) => onBoard(i, statusField)).join(" ")} }`, vars(boards));
   const triage = boards
     .map((b, i) => ({ ...b, statuses: (data[`b${i}`]?.projectV2?.field?.options || []).map((o) => o.name).filter((name) => /triage/i.test(name)) }))
     .filter((b) => b.statuses.length);
   if (!triage.length) return [];
   const items = (i) => `items(first: 100, query: $q${i}) { nodes { content { ... on Issue { ${ISSUE_FIELDS} } } } }`;
   const queries = Object.fromEntries(triage.map((b, i) => [`q${i}`, `is:issue is:open status:${b.statuses.map((s) => `"${s}"`).join(",")}`]));
-  const res = await graphql(token, `query(${params(triage, "q")}) { ${triage.map((_, i) => onBoard(i, items(i))).join(" ")} }`, { ...vars(triage), ...queries });
+  const res = await graphql(host, token, `query(${params(triage, "q")}) { ${triage.map((_, i) => onBoard(i, items(i))).join(" ")} }`, { ...vars(triage), ...queries });
   const slugs = new Set(repos.map((r) => r.slug.toLowerCase()));
   return triage
     .flatMap((_, i) => res.data[`b${i}`]?.projectV2?.items?.nodes || [])
@@ -341,7 +341,7 @@ async function fetchBoardTriage(token, repos, ctx) {
     .filter((i) => i && slugs.has(i.repo.toLowerCase()));
 }
 
-export async function fetchDashboard({ token, login, repos, includeTeamReviews, watching = {} }) {
+export async function fetchDashboard({ host, token, login, repos, includeTeamReviews, watching = {} }) {
   const scope = repos.map((r) => `repo:${r.slug}`).join(" ");
   const daysAgo = (n) => todayKey(new Date(Date.now() - n * 86400000));
   const queries = {
@@ -367,13 +367,13 @@ export async function fetchDashboard({ token, login, repos, includeTeamReviews, 
 
   const ctx = { login, approvals: Object.fromEntries(repos.map((r) => [r.slug, r.approvals])) };
   // Board statuses are extra: a token without `read:project` still gets the triage label.
-  const boardTriage = fetchBoardTriage(token, repos, ctx).catch(() => []);
+  const boardTriage = fetchBoardTriage(host, token, repos, ctx).catch(() => []);
   const watched = Object.keys(watching).slice(0, 60);
   const results = await Promise.allSettled(
     PARTS.filter((names) => names.every((n) => queries[n])).map((names) => {
       const vars = Object.fromEntries(names.map((n) => [n, queries[n]]));
       const query = dashboardQuery(names, repos);
-      return graphql(token, query, { ...vars, ...(query.includes("$login") && { login }), ...(names === EXTRAS_PART && { watched }) });
+      return graphql(host, token, query, { ...vars, ...(query.includes("$login") && { login }), ...(names === EXTRAS_PART && { watched }) });
     })
   );
   const ok = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
@@ -382,7 +382,7 @@ export async function fetchDashboard({ token, login, repos, includeTeamReviews, 
   const errors = [...ok.flatMap((r) => r.errors), ...results.filter((r) => r.status === "rejected").map((r) => r.reason.message)];
   const { sso, scopes, expires } = ok[0];
   const failed = Object.keys(queries).filter((k) => !data[k]);
-  if (failed.length === Object.keys(queries).length) throw new GitHubError(errors[0] || "GitHub returned no data for your searches.", 200, sso);
+  if (failed.length === Object.keys(queries).length) throw new GitHubError(errors[0] || `${host} returned no data for your searches.`, 200, sso);
 
   const health = {};
   repos.forEach((r, i) => {
@@ -446,9 +446,9 @@ export async function fetchDashboard({ token, login, repos, includeTeamReviews, 
 // ---------- the notifications inbox ----------
 
 /** GitHub's own unread notifications for these repos. Needs a classic token with the `notifications` or `repo` scope. */
-export async function fetchInbox(token, repos) {
+export async function fetchInbox(host, token, repos) {
   const slugs = new Set(repos.map((r) => r.slug.toLowerCase()));
-  const { json } = await request("/notifications?per_page=50", token);
+  const { json } = await request(host, "/notifications?per_page=50", token);
   return json
     .filter((t) => slugs.has(t.repository.full_name.toLowerCase()))
     .map((t) => ({
@@ -461,7 +461,7 @@ export async function fetchInbox(token, repos) {
       url: t.subject.url
         ? t.subject.type === "Release"
           ? `${t.repository.html_url}/releases`
-          : t.subject.url.replace("https://api.github.com/repos/", "https://github.com/").replace(/\/pulls\/(\d+)/, "/pull/$1").replace("/commits/", "/commit/")
+          : t.subject.url.replace(t.repository.url, t.repository.html_url).replace(/\/pulls\/(\d+)/, "/pull/$1").replace("/commits/", "/commit/")
         : `${t.repository.html_url}/notifications`,
     }));
 }
@@ -469,22 +469,22 @@ export async function fetchInbox(token, repos) {
 // ---------- changes made from the page ----------
 // Each runs as the token's owner, only when the user clicks for it.
 
-export const addLabels = (token, slug, number, labels) => request(`/repos/${slug}/issues/${number}/labels`, token, { method: "POST", body: JSON.stringify({ labels }) });
+export const addLabels = (host, token, slug, number, labels) => request(host, `/repos/${slug}/issues/${number}/labels`, token, { method: "POST", body: JSON.stringify({ labels }) });
 
 /** GitHub merges the PR, or adds it to the merge queue, once its checks and reviews pass. A merge queue ignores `method`. */
-export async function enableAutoMerge(token, prId, method = "SQUASH") {
-  const { errors } = await graphql(token, "mutation($id: ID!, $method: PullRequestMergeMethod) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: $method }) { clientMutationId } }", { id: prId, method });
+export async function enableAutoMerge(host, token, prId, method = "SQUASH") {
+  const { errors } = await graphql(host, token, "mutation($id: ID!, $method: PullRequestMergeMethod) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: $method }) { clientMutationId } }", { id: prId, method });
   if (errors.length) throw new GitHubError(errors[0], 200);
 }
 
-export const rerunFailedJobs = (token, slug, runId) => request(`/repos/${slug}/actions/runs/${runId}/rerun-failed-jobs`, token, { method: "POST" });
+export const rerunFailedJobs = (host, token, slug, runId) => request(host, `/repos/${slug}/actions/runs/${runId}/rerun-failed-jobs`, token, { method: "POST" });
 
-export const requestReviewers = (token, slug, number, reviewers) => request(`/repos/${slug}/pulls/${number}/requested_reviewers`, token, { method: "POST", body: JSON.stringify({ reviewers }) });
+export const requestReviewers = (host, token, slug, number, reviewers) => request(host, `/repos/${slug}/pulls/${number}/requested_reviewers`, token, { method: "POST", body: JSON.stringify({ reviewers }) });
 
-export const removeReviewer = (token, slug, number, login) => request(`/repos/${slug}/pulls/${number}/requested_reviewers`, token, { method: "DELETE", body: JSON.stringify({ reviewers: [login] }) });
+export const removeReviewer = (host, token, slug, number, login) => request(host, `/repos/${slug}/pulls/${number}/requested_reviewers`, token, { method: "DELETE", body: JSON.stringify({ reviewers: [login] }) });
 
 /** Approves (`APPROVE`), requests changes (`REQUEST_CHANGES`) or comments (`COMMENT`) on a PR, with `body` as the review's comment. */
-export const submitReview = (token, slug, number, event, body = "") => request(`/repos/${slug}/pulls/${number}/reviews`, token, { method: "POST", body: JSON.stringify({ event, body }) });
+export const submitReview = (host, token, slug, number, event, body = "") => request(host, `/repos/${slug}/pulls/${number}/reviews`, token, { method: "POST", body: JSON.stringify({ event, body }) });
 
 /** "closed" or "open" (to undo a close). */
-export const setPrState = (token, slug, number, state) => request(`/repos/${slug}/pulls/${number}`, token, { method: "PATCH", body: JSON.stringify({ state }) });
+export const setPrState = (host, token, slug, number, state) => request(host, `/repos/${slug}/pulls/${number}`, token, { method: "PATCH", body: JSON.stringify({ state }) });

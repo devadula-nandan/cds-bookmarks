@@ -4,6 +4,7 @@ import { askBob, issueFormPrompt, jsonReply, todaysAnswer, withoutSteps } from "
 import { fmtTime, parseTime, plural, repoShort, storage, todayKey, uid, updateDay } from "../core.js";
 import { followUpPrompt, followUpReply, huntableRepos, isHunting } from "../hunt.js";
 import { standup } from "../insights.js";
+import { repoBySlug } from "../repos.js";
 import { todaysMeetings } from "../sync.js";
 import { openBob, renderBob } from "./bob.js";
 import { icon } from "./icons.js";
@@ -133,16 +134,17 @@ async function huntNow() {
  */
 function issueUrl(report) {
   const { pick, form, ...fields } = report.issue || {};
+  const repoUrl = repoBySlug(report.repo)?.url || `https://github.com/${report.repo}`;
   // The report without its steps or any "---" rules around it. Reports from before "Suggested fix" said "Fix".
   let full = withoutSteps(report.markdown.replace(/^(\s*---\s*\n)+|(\n\s*---\s*)+$/g, "")).replace(/\*\*Fix(:?)\*\*/, "**Suggested fix$1**");
   // A hunt of the remote's main swaps the "Where" line for a link to the commit, which GitHub shows as a
   // snippet of the code; a hunt of a local clone keeps it, as that commit may not be on GitHub.
   if (report.branch?.endsWith("/main") && report.file) {
-    full = full.replace(/^\*\*Where.*$/m, `**Where:**\n\nhttps://github.com/${report.repo}/blob/${report.head}/${report.file}${report.line ? `#L${report.line}` : ""}`);
+    full = full.replace(/^\*\*Where.*$/m, `**Where:**\n\n${repoUrl}/blob/${report.head}/${report.file}${report.line ? `#L${report.line}` : ""}`);
   }
   // carbon-charts' form calls the field "what-happened"; the other Carbon repos call it "description".
   const field = report.repo.endsWith("/carbon-charts") ? "what-happened" : "description";
-  const url = (text) => `https://github.com/${report.repo}/issues/new?${new URLSearchParams({ ...fields, template: "BUG_REPORT.yaml", title: `[Bug]: ${report.title}`, [field]: text })}`;
+  const url = (text) => `${repoUrl}/issues/new?${new URLSearchParams({ ...fields, template: "BUG_REPORT.yaml", title: `[Bug]: ${report.title}`, [field]: text })}`;
   let body = full;
   while (url(body).length > 7000) body = `${full.slice(0, Math.floor(body.length * 0.85))}\n\n…`;
   return url(body);

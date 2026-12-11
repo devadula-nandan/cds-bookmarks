@@ -1,14 +1,14 @@
 // The Settings sheet. Sections fold like an accordion: opening one closes the others.
 
 import { bobStatus } from "../bob.js";
-import { NOTIFY_LABELS, plural, saveSettings, storage, uid } from "../core.js";
+import { NOTIFY_LABELS, connectedHosts, loadSettings, plural, saveSettings, storage, tokenUrl, uid } from "../core.js";
 import { fetchViewer } from "../github.js";
-import { repos } from "../repos.js";
+import { repoHosts, repos } from "../repos.js";
 import { requestSync } from "./header.js";
 import { icon } from "./icons.js";
 import { html, live, nothing, render, repeat } from "./lit.js";
 import { renderAll } from "./main.js";
-import { $, $$, CLASSIC_TOKEN_URL, armed, confirmed, state, toast, toggle } from "./ui.js";
+import { $, $$, armed, confirmed, state, toast, toggle } from "./ui.js";
 
 const sheet = () => $("#settings");
 let openSection = "github";
@@ -21,27 +21,36 @@ const select = (setting, value, options) => html`<select class="input input--sel
 /** A destructive button: the first click arms it (see confirmed() in ui.js), the second does it. */
 const danger = (action, label, sm = false) => html`<button class="btn btn--danger ${sm ? "btn--sm" : ""}" type="button" data-action=${action}>${armed.get(action) || label}</button>`;
 
-const classicToken = html`<a href=${CLASSIC_TOKEN_URL}>classic token</a>`;
+/** One host's token: github.com, or a GitHub Enterprise host such as github.ibm.com. */
+function accountRow(host, s) {
+  const a = s.accounts[host];
+  const on = !!a?.token;
+  const rate = state.cache?.byHost?.[host]?.rateLimit;
+  const count = repos.filter((r) => r.host === host && !s.disabledRepos.includes(r.id)).length;
+  const tokenInfo =
+    a?.scopes === null
+      ? "Fine-grained token — the GitHub inbox won't work and org policy may block it. A classic token is recommended."
+      : on && a.scopes !== undefined
+        ? html`Classic token · scopes: <code>${a.scopes || "none"}</code>`
+        : html`Use a <a href=${tokenUrl(host)}>classic token</a> with <code>repo</code>, <code>notifications</code>, <code>read:org</code> and <code>read:project</code>. Without <code>read:project</code>, Needs triage only goes by the label.`;
+  const expires = on && a.expires;
+  const disconnect = `disconnect:${host}`;
+  return html`<p class="status-line"><span class="dot dot--${on ? "success" : "neutral"}"></span><span><b>${host}</b> · ${on ? html`Connected${a.login ? html` as <b>${a.login}</b>` : nothing}` : "Not connected"} · ${plural(count, "repo")}</span></p>
+    <form class="field-row" data-form="connect" data-host=${host}>
+      <input class="input" type="password" name="token" placeholder=${on ? "Paste a new token to replace it" : "ghp_…"} autocomplete="off" aria-label="${host} token">
+      <button class="btn btn--primary" type="submit">${on ? "Replace" : "Connect"}</button>
+      ${on ? html`<button class="btn btn--danger" type="button" data-action="disconnect" data-host=${host}>${armed.get(disconnect) || "Disconnect"}</button>` : nothing}
+    </form>
+    <p class="hint">${tokenInfo}${expires ? ` · Expires ${new Date(expires).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}.` : ""}${rate ? ` · API budget: ${rate.remaining}/${rate.limit} this hour.` : ""}</p>`;
+}
 
 function githubSection(s) {
-  const rate = state.cache?.data?.rateLimit;
-  const expires = state.cache?.data?.tokenExpires;
-  const tokenInfo =
-    s.tokenScopes === null
-      ? "Fine-grained token — the GitHub inbox won't work and org policy may block it. A classic token is recommended."
-      : s.tokenScopes !== undefined && s.token
-        ? html`Classic token · scopes: <code>${s.tokenScopes || "none"}</code>`
-        : html`Use a ${classicToken} with <code>repo</code>, <code>notifications</code>, <code>read:org</code> and <code>read:project</code>. Without <code>read:project</code>, Needs triage only goes by the label.`;
+  const hosts = [...new Set([...repoHosts(s), ...connectedHosts(s)])];
   return section(
     "github",
     "GitHub",
-    html`<p class="status-line"><span class="dot dot--${s.token ? "success" : "neutral"}"></span>${s.token ? html`Connected${s.login ? html` as <b>${s.login}</b>` : nothing}` : "Not connected"}</p>
-      <form class="field-row" data-form="connect">
-        <input class="input" type="password" name="token" placeholder=${s.token ? "Paste a new token to replace it" : "ghp_…"} autocomplete="off" aria-label="GitHub token">
-        <button class="btn btn--primary" type="submit">${s.token ? "Replace" : "Connect"}</button>
-        ${s.token ? danger("disconnect", "Disconnect") : nothing}
-      </form>
-      <p class="hint">${tokenInfo}${expires ? ` · Expires ${new Date(expires).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}.` : ""}${rate ? ` · API budget: ${rate.remaining}/${rate.limit} this hour.` : ""}</p>
+    html`${(hosts.length ? hosts : ["github.com"]).map((h) => accountRow(h, s))}
+      <p class="hint">Each repo's host comes from its link. For GitHub Enterprise, add a repo on your host (like <code>github.ibm.com/org/repo</code>) under Repositories, then connect a token for that host here.</p>
       <div class="fields">
         <label class="field"><span>Check GitHub every</span>${select("pollMinutes", s.pollMinutes, [1, 2, 3, 5, 10, 15].map((m) => [m, `${m} min`]))}</label>
         <label class="field"><span>Reviews are overdue after</span>${select("staleReviewDays", s.staleReviewDays, [1, 2, 3, 5].map((d) => [d, plural(d, "day")]))}</label>
@@ -195,22 +204,29 @@ export async function checkBob() {
 }
 
 export async function connect(token, form) {
-  token = token.trim();
+  const host = form.dataset.host || "github.com";
   if (!token) return;
-  form.querySelector("[type=submit]").disabled = true;
+  // api.github.com is in the manifest; an Enterprise host is asked for now, while the click still counts.
+  const allowed = host === "github.com" ? true : chrome.permissions.request({ origins: [`https://${host}/*`] });
+  const submit = form.querySelector("[type=submit]");
+  submit.disabled = true;
   try {
-    const viewer = await fetchViewer(token);
-    // A different account starts fresh.
-    await storage.remove(["cache", "snapshot", "status", "activity", "activitySeenAt", "activityClearedAt"]);
-    Object.assign(state, { cache: null, status: {}, activity: [], seenAt: null, clearedAt: null });
-    state.settings = await saveSettings({ token, login: viewer.login, tokenScopes: viewer.scopes });
-    toast(`Connected as ${viewer.login}`, "success");
+    if (!(await allowed)) throw new Error(`Chrome needs your permission to reach ${host}.`);
+    const viewer = await fetchViewer(host, token);
+    const { accounts } = await loadSettings();
+    // A different account on this host starts fresh.
+    if (accounts[host]?.login && accounts[host].login !== viewer.login) {
+      await storage.remove(["cache", "snapshot", "status", "activity", "activitySeenAt", "activityClearedAt"]);
+      Object.assign(state, { cache: null, status: {}, activity: [], seenAt: null, clearedAt: null });
+    }
+    state.settings = await saveSettings({ accounts: { ...accounts, [host]: { token, login: viewer.login, scopes: viewer.scopes } } });
+    toast(`Connected to ${host} as ${viewer.login}`, "success");
     sheet().close();
     renderAll();
     requestSync();
   } catch (err) {
     toast(`Couldn't connect: ${err.message}`, "error");
-    form.querySelector("[type=submit]").disabled = false;
+    submit.disabled = false;
   }
 }
 
@@ -264,10 +280,16 @@ export const settingsActions = {
     renderSettings();
   },
   disconnect: async (el) => {
-    if (!confirmed(el.dataset.action, "Click again to disconnect", renderSettings)) return;
-    await storage.remove(["cache", "snapshot", "status", "activity"]);
-    Object.assign(state, { cache: null, status: {}, activity: [] });
-    state.settings = await saveSettings({ token: "", login: "", tokenScopes: undefined });
+    const host = el.dataset.host;
+    if (!confirmed(`disconnect:${host}`, "Click again to disconnect", renderSettings)) return;
+    const { [host]: _, ...accounts } = (await loadSettings()).accounts;
+    state.settings = await saveSettings({ accounts });
+    if (host !== "github.com") chrome.permissions.remove({ origins: [`https://${host}/*`] }).catch(() => {});
+    if (connectedHosts(state.settings).length) requestSync();
+    else {
+      await storage.remove(["cache", "snapshot", "status", "activity"]);
+      Object.assign(state, { cache: null, status: {}, activity: [] });
+    }
     renderAll();
     renderSettings();
   },

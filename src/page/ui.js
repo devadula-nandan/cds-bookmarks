@@ -1,9 +1,9 @@
 // The page's state (a copy of what's in storage) and small helpers shared by every part of the page.
 
 import { MODES, answerKey, modeFor } from "../bob.js";
-import { defaultSettings, timeAgo, todayKey } from "../core.js";
+import { connectedHosts, defaultSettings, hostOf, timeAgo, todayKey } from "../core.js";
 import { focusQueue, isSnoozed } from "../insights.js";
-import { repoLabel, repos } from "../repos.js";
+import { enabledRepos, repoHosts, repoLabel, repos } from "../repos.js";
 import DOMPurify from "../vendor/purify.es.js";
 import { icon } from "./icons.js";
 import { html, live, nothing, repeat, unsafeHTML } from "./lit.js";
@@ -12,7 +12,6 @@ export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 export const PRIVACY_URL = "https://github.com/devadula-nandan/cds-bookmarks/blob/main/PRIVACY.md";
-export const CLASSIC_TOKEN_URL = "https://github.com/settings/tokens/new?scopes=repo,notifications,read:org,read:project&description=Dev%20Dashboard";
 
 /** Everything the page shows. main.js loads it from storage and keeps it current as storage changes. */
 export const state = {
@@ -38,14 +37,30 @@ export const saveView = () => localStorage.setItem("devdash-tab", view.tab);
 // ---------- derived state ----------
 
 export const data = () => state.cache?.data || null;
-export const connected = () => !!state.settings.token;
+export const connected = () => connectedHosts(state.settings).length > 0;
 export const aiOn = () => state.settings.ai;
 export const allTasks = () => focusQueue(data(), state.settings);
 export const visibleTasks = () => allTasks().filter((t) => !isSnoozed(t, state.day.snoozed, state.untilChange));
 export const activityList = () => state.activity.filter((a) => !state.clearedAt || a.createdAt > state.clearedAt);
 export const unread = () => activityList().filter((a) => !state.seenAt || a.createdAt > state.seenAt).length;
 export const shownRepos = () => repos.filter((r) => !state.settings.disabledRepos.includes(r.id));
-export const searchUrl = (q) => `https://github.com/search?type=issues&q=${encodeURIComponent(q)}`;
+/** The GitHub hosts the enabled repos are on, github.com first. */
+export const hosts = () => repoHosts(state.settings);
+export const repoScope = (host = hosts()[0]) => enabledRepos(state.settings).filter((r) => r.host === host).map((r) => `repo:${r.slug}`).join(" ");
+export const searchUrl = (q, host = hosts()[0] || "github.com") => `https://${host}/search?type=issues&q=${encodeURIComponent(q)}`;
+
+/** "Open on GitHub" links, one per host: `url(host)` gives each host's page. */
+export function hostLinks(url, label = "Open on GitHub") {
+  const all = hosts().length ? hosts() : ["github.com"];
+  const links = all.map((h) => html`<a class="link" href=${url(h)}>${all.length > 1 ? `Open on ${h}` : label}</a>`);
+  return all.length > 1 ? html`<span class="work__foot-group">${links}</span>` : links;
+}
+
+/** The account an item belongs to, `{ host, token, login }`, for the changes made from the page. */
+export function accountFor(item) {
+  const host = hostOf(item.url);
+  return { host, ...state.settings.accounts[host] };
+}
 
 /** "error", "warning" or "success" for a repo's main branch. */
 export function mainTone(main) {

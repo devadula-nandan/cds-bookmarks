@@ -1,6 +1,6 @@
 // The work panel: the For you tab, the Issues and Pull requests tabs (GitHub's own views of them), snoozing, and the one-click fixes on rows (ready to merge, re-run CI, step off a stale review, close a stale PR).
 
-import { ageDays, plural, storage, updateDay } from "../core.js";
+import { ageDays, plural, storage, tokenUrl, updateDay } from "../core.js";
 import { TRIAGE_LABELS, addLabels, enableAutoMerge, removeReviewer, requestReviewers, rerunFailedJobs, setPrState } from "../github.js";
 import { STALE_DAYS, ageText, askedAt, bucket, checkHint, isBot, isSnoozed, prState, reviewSize, weekStats } from "../insights.js";
 import { repoBySlug } from "../repos.js";
@@ -8,7 +8,7 @@ import { requestSync, syncNotice, tokenNotice } from "./header.js";
 import { icon } from "./icons.js";
 import { html, nothing, render } from "./lit.js";
 import { renderAll } from "./main.js";
-import { $, $$, CLASSIC_TOKEN_URL, PRIVACY_URL, aiOn, allTasks, bobTargets, connected, data, emptyState, foldSection, listSection, openFolds, ref, row, saveView, skeleton, state, toast, view, visibleTasks } from "./ui.js";
+import { $, $$, PRIVACY_URL, accountFor, aiOn, allTasks, bobTargets, connected, data, emptyState, foldSection, hostLinks, hosts, listSection, openFolds, ref, row, saveView, skeleton, state, toast, view, visibleTasks } from "./ui.js";
 
 // ---------- rows ----------
 
@@ -281,7 +281,7 @@ function issuesTab(d) {
       assigned.length || mentioning.length || created.length
         ? html`${listSection("assigned", "Assigned to me", assigned, issueRow("assigned"), byId)}${listSection("mentioning", "Mentioning me", mentioning, issueRow("mentioning"), byId)}${listSection("created", "Created by me", created, issueRow("created"), byId)}${folds}`
         : html`${emptyState("check", "No open issues assigned to you, mentioning you or created by you")}${folds}`,
-    foot: html`<span class="work__foot-group"><a class="link" href="#" data-action="show-triage">${plural(d.triage.total, "issue")} ${d.triage.total === 1 ? "needs" : "need"} triage</a>${bob}</span><a class="link" href="https://github.com/issues/assigned">Open on GitHub</a>`,
+    foot: html`<span class="work__foot-group"><a class="link" href="#" data-action="show-triage">${plural(d.triage.total, "issue")} ${d.triage.total === 1 ? "needs" : "need"} triage</a>${bob}</span>${hostLinks((h) => `https://${h}/issues/assigned`)}`,
   };
 }
 
@@ -317,7 +317,7 @@ function pullRequestsTab(d) {
     body: any
       ? html`${listSection("yours", "Needs your review", s.yours, reviewRow, byId)}${listSection("team", "Needs your teams' review", s.team, teamReviewRow, byId)}${listSection("drafts", "Your drafts", s.drafts, myPrRow, byId)}${listSection("waiting", "Waiting for review or checks", s.waiting, myPrRow, byId)}${listSection("action", "Needs action", s.action, myPrRow, byId)}${listSection("ready", "Ready to merge", s.ready, myPrRow, byId)}${foldSection("reviewed", "Reviewed by you", s.reviewed, reviewedRow, byId, "still open")}${following}`
       : html`${emptyState("check", "No open pull requests")}${following}`,
-    foot: html`${weekLine(d)}<a class="link" href="https://github.com/pulls/inbox">Open on GitHub</a>`,
+    foot: html`${weekLine(d)}${hostLinks((h) => (h === "github.com" ? `https://${h}/pulls/inbox` : `https://${h}/pulls`))}`,
   };
 }
 
@@ -337,25 +337,28 @@ const TABS = [
   { id: "prs", label: "Pull requests", render: pullRequestsTab, count: (d) => d.mine.total + inboxSections(d).yours.length },
 ];
 
-const CONNECT = html`
-  <div class="connect">
-    <span class="connect__mark">${icon("github", 28)}</span>
-    <h2>Connect GitHub</h2>
-    <p class="connect__lead">See review requests, your PRs, CI status, mentions and main-branch health for your Carbon repos — on every new tab.</p>
-    <ol class="connect__steps">
-      <li>Create a <a href=${CLASSIC_TOKEN_URL}>classic token</a> with <code>repo</code>, <code>notifications</code>, <code>read:org</code> and <code>read:project</code>.</li>
-      <li>Paste it below. Your username is detected automatically.</li>
-    </ol>
-    <form class="connect__form" data-form="connect">
-      <input class="input" type="password" name="token" placeholder="ghp_…" autocomplete="off" aria-label="GitHub token" required>
-      <button class="btn btn--primary" type="submit">Connect</button>
-    </form>
-    <p class="connect__note">By connecting, you let Dev Dashboard read your GitHub pull requests, issues, reviews, comments and notifications with this token. The token and that data stay in this browser and are only sent to api.github.com. <a href=${PRIVACY_URL}>Privacy policy</a></p>
-  </div>`;
+function connectView() {
+  const host = hosts()[0] || "github.com";
+  return html`
+    <div class="connect">
+      <span class="connect__mark">${icon("github", 28)}</span>
+      <h2>Connect ${host === "github.com" ? "GitHub" : host}</h2>
+      <p class="connect__lead">See review requests, your PRs, CI status, mentions and main-branch health for your Carbon repos — on every new tab.</p>
+      <ol class="connect__steps">
+        <li>Create a <a href=${tokenUrl(host)}>classic token</a> on ${host} with <code>repo</code>, <code>notifications</code>, <code>read:org</code> and <code>read:project</code>.</li>
+        <li>Paste it below. Your username is detected automatically.${hosts().length > 1 ? " Connect your other GitHub hosts in Settings." : ""}</li>
+      </ol>
+      <form class="connect__form" data-form="connect" data-host=${host}>
+        <input class="input" type="password" name="token" placeholder="ghp_…" autocomplete="off" aria-label="${host} token" required>
+        <button class="btn btn--primary" type="submit">Connect</button>
+      </form>
+      <p class="connect__note">By connecting, you let Dev Dashboard read your GitHub pull requests, issues, reviews, comments and notifications with this token. The token and that data stay in this browser and are only sent to ${host === "github.com" ? "api.github.com" : host}. <a href=${PRIVACY_URL}>Privacy policy</a></p>
+    </div>`;
+}
 
 export function renderWork() {
   const el = $("#work");
-  if (!connected()) return render(CONNECT, el);
+  if (!connected()) return render(connectView(), el);
   bobTargets.clear();
   const d = data();
   if (!TABS.some((t) => t.id === view.tab)) view.tab = "focus";
@@ -468,14 +471,14 @@ const fixActions = {
   "pr-ready": (el) => {
     const pr = findPr(el.dataset.id);
     const label = data().repos?.[pr.repo]?.readyLabel;
-    const token = state.settings.token;
+    const { host, token } = accountFor(pr);
     const merges = pr.canAutoMerge && !pr.autoMerge;
     change(
       el,
       "Marking…",
       async () => {
-        if (label && !pr.labels.includes(label)) await addLabels(token, pr.repo, pr.number, [label]);
-        if (merges) await enableAutoMerge(token, pr.id, data().repos[pr.repo]?.mergeMethod);
+        if (label && !pr.labels.includes(label)) await addLabels(host, token, pr.repo, pr.number, [label]);
+        if (merges) await enableAutoMerge(host, token, pr.id, data().repos[pr.repo]?.mergeMethod);
       },
       merges ? `Auto-merge is on for #${pr.number}. GitHub merges it once checks pass.` : `Marked #${pr.number} ready to merge`
     );
@@ -483,17 +486,18 @@ const fixActions = {
   "pr-rerun": (el) => {
     const pr = findPr(el.dataset.id);
     const runs = [...new Set(pr.failingChecks.map((c) => c.runId).filter(Boolean))];
-    change(el, "Starting…", () => Promise.all(runs.map((id) => rerunFailedJobs(state.settings.token, pr.repo, id))), `Re-running ${pr.failingChecks.map((c) => c.name).join(", ")} on #${pr.number}`);
+    const { host, token } = accountFor(pr);
+    change(el, "Starting…", () => Promise.all(runs.map((id) => rerunFailedJobs(host, token, pr.repo, id))), `Re-running ${pr.failingChecks.map((c) => c.name).join(", ")} on #${pr.number}`);
   },
   "pr-unrequest": (el) => {
     const pr = findPr(el.dataset.id);
-    const { token, login } = state.settings;
-    change(el, "Removing…", () => removeReviewer(token, pr.repo, pr.number, login), `You're no longer a reviewer on #${pr.number}`, () => requestReviewers(token, pr.repo, pr.number, [login]));
+    const { host, token, login } = accountFor(pr);
+    change(el, "Removing…", () => removeReviewer(host, token, pr.repo, pr.number, login), `You're no longer a reviewer on #${pr.number}`, () => requestReviewers(host, token, pr.repo, pr.number, [login]));
   },
   "pr-close": (el) => {
     const pr = findPr(el.dataset.id);
-    const token = state.settings.token;
-    change(el, "Closing…", () => setPrState(token, pr.repo, pr.number, "closed"), `Closed #${pr.number}`, () => setPrState(token, pr.repo, pr.number, "open"));
+    const { host, token } = accountFor(pr);
+    change(el, "Closing…", () => setPrState(host, token, pr.repo, pr.number, "closed"), `Closed #${pr.number}`, () => setPrState(host, token, pr.repo, pr.number, "open"));
   },
 };
 

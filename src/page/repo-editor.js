@@ -4,7 +4,7 @@
 // file; Export JSON downloads it to replace bookmarks.json, and Reset loads the file back in.
 
 import { storage } from "../core.js";
-import { fileRepos, nameOf, rawRepos, slugOf, upgradeRepo } from "../repos.js";
+import { fileRepos, nameOf, parseRepo, rawRepos, repoField, upgradeRepo } from "../repos.js";
 import { icon } from "./icons.js";
 import { html, live, nothing, render, repeat } from "./lit.js";
 import { $, logo, toast } from "./ui.js";
@@ -50,19 +50,19 @@ function field(i, key, label, value, { mono = false, placeholder = "", type = "t
 }
 
 function repoBlock(entry, i) {
-  const slug = slugOf(entry.repo);
+  const slug = parseRepo(entry.repo)?.slug;
   const name = entry.name || nameOf(slug);
   return html`
     <section class="editor-repo">
       <header class="editor-repo__head">
         <span class="editor-repo__logo" aria-hidden="true">${logo(entry.icon)}</span>
-        <span class="editor-repo__name">${name || "New repository"}<small class="mono">${slug || ""}</small></span>
+        <span class="editor-repo__name">${name || "New repository"}<small class="mono">${repoField(entry.repo) || ""}</small></span>
         <button class="icon-btn icon-btn--sm" data-action="editor-move" data-index=${i} data-by="-1" aria-label="Move up" data-tooltip="Move up" ?disabled=${!i}>${icon("arrowUp", 14)}</button>
         <button class="icon-btn icon-btn--sm" data-action="editor-move" data-index=${i} data-by="1" aria-label="Move down" data-tooltip="Move down" ?disabled=${i >= draft.length - 1}>${icon("arrowDown", 14)}</button>
         <button class="icon-btn icon-btn--sm" data-action="editor-remove" data-index=${i} aria-label="Remove ${name || "repo"}" data-tooltip="Remove repo">${icon("trash", 14)}</button>
       </header>
       <div class="fields">
-        ${field(i, "repo", "GitHub repo", entry.repo, { mono: true, placeholder: "owner/repo, or paste its link" })}
+        ${field(i, "repo", "GitHub repo", entry.repo, { mono: true, placeholder: "owner/repo, or paste its link (GitHub Enterprise too)" })}
         ${field(i, "name", "Name", entry.name, { placeholder: nameOf(slug) || "Carbon" })}
         ${field(i, "clone", "Local clone", entry.clone, { mono: true, placeholder: "Optional, like ~/Source/carbon" })}
         ${field(i, "approvals", "Approvals to merge", entry.approvals, { type: "number", placeholder: "1" })}
@@ -135,17 +135,17 @@ function exportJson(list = rawRepos()) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** The draft as it's saved: the repo as "owner/repo", approvals as a number. */
+/** The draft as it's saved: the repo as "owner/repo" (or "host/owner/repo" off github.com), approvals as a number. */
 const cleaned = () =>
   draft.map((entry) => {
-    const out = { ...entry, repo: slugOf(entry.repo) || entry.repo };
+    const out = { ...entry, repo: repoField(entry.repo) || entry.repo };
     if (out.approvals) out.approvals = Number(out.approvals) || 1;
     if (out.approvals === 1) delete out.approvals;
     return out;
   });
 
 function problems(list) {
-  const slugs = list.map((e) => slugOf(e.repo)?.toLowerCase());
+  const slugs = list.map((e) => repoField(e.repo)?.toLowerCase());
   const out = [];
   list.forEach((e, i) => {
     if (!slugs[i]) out.push(`repo ${i + 1} needs a GitHub repo, like owner/repo`);

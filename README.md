@@ -36,6 +36,8 @@ Or load it unpacked:
 
 The token stays in the extension's storage and is only sent to `api.github.com`. See the [privacy policy](PRIVACY.md).
 
+GitHub Enterprise works too, alongside github.com. Add a repo on your host in **Settings → Repositories → Edit repositories** (say `github.ibm.com/org/repo`, or paste any link into it), then connect a token for that host in **Settings → GitHub**. Chrome asks once for permission to reach the host.
+
 To update an unpacked install, replace the folder's files with a newer release and click the reload icon on the extension's card. Don't remove the extension: that erases your token, settings and to-dos. To track `main` instead, load a clone of this repo and `git pull` to update. Changes land on the `carbon-dev` branch before `main`; check it out to try them first.
 
 ## Bob
@@ -86,7 +88,7 @@ The repos come from [`bookmarks.json`](bookmarks.json). An entry holds only what
 }
 ```
 
-- Only `repo` is required. `name` defaults to the repo's name, and `approvals` (how many a PR needs before it's ready to merge) to 1.
+- Only `repo` is required: `owner/name` for github.com, or `host/owner/name` (or any link into the repo) for GitHub Enterprise, like `github.ibm.com/org/repo`. `name` defaults to the repo's name, and `approvals` (how many a PR needs before it's ready to merge) to 1.
 - Every repo gets its Issues and Pull Requests links. A link to a GitHub project is the sprint board.
 - **Ready to merge** adds the repo's own "ready to merge" label, if it has one (Carbon's is `status: ready to merge 🎉`).
 - `clone` is optional; without it, the repo gets no VS Code link or bug hunts.

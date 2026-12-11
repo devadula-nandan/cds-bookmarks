@@ -7,7 +7,7 @@ import { askedAt, isBot, prState, reviewSize } from "../insights.js";
 import { requestSync } from "./header.js";
 import { icon } from "./icons.js";
 import { html, live, nothing } from "./lit.js";
-import { armed, confirmed, fact, findItem, state, toast } from "./ui.js";
+import { accountFor, armed, confirmed, fact, findItem, state, toast } from "./ui.js";
 
 // ---------- the facts ----------
 
@@ -122,7 +122,8 @@ async function submit(el) {
   sending.set(id, event);
   redraw();
   try {
-    await submitReview(state.settings.token, pr.repo, pr.number, event, body);
+    const { host, token } = accountFor(pr);
+    await submitReview(host, token, pr.repo, pr.number, event, body);
     drafts.delete(id);
     toast(`${EVENTS[event].done} #${pr.number}`, "success");
     requestSync();

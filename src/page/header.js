@@ -2,17 +2,17 @@
 // the Activity drawer, and asking the background worker to sync.
 
 import { planKey } from "../bob.js";
-import { fmtTime, plural, repoShort, timeAgo } from "../core.js";
+import { connectedHosts, fmtTime, plural, repoShort, timeAgo, tokenUrl } from "../core.js";
 import { greeting, summary } from "../insights.js";
 import { EVENT_TYPES } from "../sync.js";
 import { icon } from "./icons.js";
 import { html, nothing, render, repeat } from "./lit.js";
-import { $, CLASSIC_TOKEN_URL, activityList, agoText, aiOn, connected, data, dayLabel, go, iconChip, logo, mainTone, shownRepos, state, timeEl, toast, unread, visibleTasks, vscodeUrl } from "./ui.js";
+import { $, activityList, agoText, aiOn, connected, data, dayLabel, go, hosts, iconChip, logo, mainTone, shownRepos, state, timeEl, toast, unread, visibleTasks, vscodeUrl } from "./ui.js";
 
 export function renderMasthead() {
   const now = new Date();
   const d = data();
-  const name = (d?.viewer?.name || state.settings.login || "").split(" ")[0];
+  const name = (d?.viewer?.name || state.settings.accounts[connectedHosts(state.settings)[0]]?.login || "").split(" ")[0];
   $("#date").textContent = `${now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })} · ${fmtTime(now)}`;
   $("#greeting").textContent = `${greeting(now)}${name ? `, ${name}` : ""}`;
   $("#summary").textContent = !connected()
@@ -33,7 +33,7 @@ export function renderTools() {
   const count = unread();
   let status = nothing;
   if (connected() && st.syncing) status = html`<span class="sync">Syncing…</span>`;
-  else if (connected() && st.error) status = html`<button class="sync sync--error" popovertarget="sync-error" style="anchor-name: --sync" data-tooltip="See what went wrong">${icon("alert", 14)}Sync failed</button>`;
+  else if (connected() && st.error) status = html`<button class="sync sync--error" popovertarget="sync-error" style="anchor-name: --sync" data-tooltip="See what went wrong">${icon("alert", 14)}${st.partial ? "Partly synced" : "Sync failed"}</button>`;
   else if (connected() && st.at) status = html`<span class="sync" data-tooltip="Last synced ${new Date(st.at).toLocaleString()}">Updated <span>${agoText(st.at)}</span></span>`;
 
   $("#search-input").placeholder = aiOn() ? "Search your PRs, issues and links, or ask Bob" : "Search your PRs, issues and links";
@@ -58,18 +58,20 @@ export function syncNotice(failed = false) {
   if (!connected() || !messages.length) return nothing;
   const text = messages.join(" ");
   const sso = errorSso || d?.sso;
-  const classic = html`<a href=${CLASSIC_TOKEN_URL}>classic token</a>`;
+  // The host the message names (every error from github.js does), else github.com.
+  const host = connectedHosts(state.settings).find((h) => text.includes(h)) || "github.com";
+  const classic = html`<a href=${tokenUrl(host)}>classic token</a>`;
   const tips = [
-    (sso || /SAML|SSO/i.test(text)) && html`The organization requires SSO. On <a href="https://github.com/settings/tokens">your tokens page</a>, choose <b>Configure SSO</b> next to this token and authorize <b>carbon-design-system</b>.`,
-    (/personal access token|fine-grained|not accessible/i.test(text) || state.settings.tokenScopes === null) && html`Fine-grained tokens can be blocked by org policy. A ${classic} with <code>repo</code>, <code>notifications</code>, <code>read:org</code> and <code>read:project</code> is most reliable.`,
-    /401|rejected/i.test(text) && html`Create a new ${classic} on github.com and paste it in Settings.`,
-    /reach api\.github\.com/i.test(text) && "On a corporate network or VPN, a proxy may be blocking api.github.com.",
+    (sso || /SAML|SSO/i.test(text)) && html`The organization requires SSO. On <a href="https://${host}/settings/tokens">your tokens page</a>, choose <b>Configure SSO</b> next to this token and authorize <b>carbon-design-system</b>.`,
+    (/personal access token|fine-grained|not accessible/i.test(text) || state.settings.accounts[host]?.scopes === null) && html`Fine-grained tokens can be blocked by org policy. A ${classic} with <code>repo</code>, <code>notifications</code>, <code>read:org</code> and <code>read:project</code> is most reliable.`,
+    /401|rejected/i.test(text) && html`Create a new ${classic} on ${host} and paste it in Settings.`,
+    /Couldn't reach/i.test(text) && `On a corporate network or VPN, a proxy may be blocking ${host}${host === "github.com" ? "" : ", or you may need to be on the VPN"}.`,
   ].filter(Boolean);
   return html`
     <div class="notice notice--${failed ? "error" : "warning"}">
       ${icon("alert", 16)}
       <div class="notice__body">
-        <p class="notice__title">${failed ? "Couldn't sync with GitHub" : `Some data couldn't load${d?.failed?.length ? ` (${d.failed.join(", ")})` : ""}`}</p>
+        <p class="notice__title">${failed ? (state.status.partial ? "Couldn't sync some of your GitHub hosts" : "Couldn't sync with GitHub") : `Some data couldn't load${d?.failed?.length ? ` (${d.failed.join(", ")})` : ""}`}</p>
         <p class="notice__text">${messages.slice(0, 2).join(" · ")}</p>
         ${tips.length ? html`<ul class="notice__hints">${tips.map((t) => html`<li>${t}</li>`)}</ul>` : nothing}
         <div class="notice__actions">
@@ -81,19 +83,23 @@ export function syncNotice(failed = false) {
     </div>`;
 }
 
-/** A week before the GitHub token expires: syncing stops the day it does. */
+/** A week before a GitHub token expires: syncing that host stops the day it does. */
 export function tokenNotice() {
-  const at = data()?.tokenExpires;
-  const days = at ? (Date.parse(at) - Date.now()) / 86400000 : Infinity;
-  if (!connected() || days > 7) return nothing;
+  const days = (host) => (Date.parse(state.settings.accounts[host].expires) - Date.now()) / 86400000;
+  // A token without an expiry gives NaN, which is never within the week.
+  const host = connectedHosts(state.settings)
+    .filter((h) => days(h) <= 7)
+    .sort((a, b) => days(a) - days(b))[0];
+  if (!host) return nothing;
+  const left = days(host);
   return html`
     <div class="notice notice--warning">
       ${icon("alert", 16)}
       <div class="notice__body">
-        <p class="notice__title">Your GitHub token expires ${days < 1 ? "today" : `in ${plural(Math.ceil(days), "day")}`}</p>
+        <p class="notice__title">Your ${host === "github.com" ? "GitHub" : host} token expires ${left < 1 ? "today" : `in ${plural(Math.ceil(left), "day")}`}</p>
         <p class="notice__text">Syncing stops when it does. Create a new classic token and paste it in Settings.</p>
         <div class="notice__actions">
-          <a class="btn btn--primary btn--sm" href=${CLASSIC_TOKEN_URL}>Create a token</a>
+          <a class="btn btn--primary btn--sm" href=${tokenUrl(host)}>Create a token</a>
           <button class="btn btn--ghost btn--sm" data-action="settings" data-section="github">Token settings</button>
         </div>
       </div>
@@ -122,7 +128,7 @@ function repoMenu(repo) {
       <span class="menu__logo">${logo(repo.logo)}</span>
       <div>
         <p class="menu__title">${repo.name}</p>
-        ${repo.slug ? html`<a class="menu__slug mono" href="https://github.com/${repo.slug}">${repoShort(repo.slug)}</a>` : nothing}
+        ${repo.slug ? html`<a class="menu__slug mono" href=${repo.url}>${repoShort(repo.slug)}</a>` : nothing}
       </div>
     </header>
     ${main ? html`<a class="menu__status" href=${main.url} data-tooltip=${main.message || ""}><span class="dot dot--${tone || "neutral"}"></span><span><b>${main.branch}</b> ${STATUS[tone] || "status unknown"}</span><span class="menu__status-meta mono">${main.sha} · ${timeAgo(main.committedAt)}</span></a>` : nothing}
@@ -190,7 +196,7 @@ export function renderActivity() {
       ${list.length
         ? html`<ul class="items drawer__list">${rows}</ul>`
         : html`<div class="empty">${iconChip("bell")}<p class="empty__title">No activity yet</p><p class="empty__text">Approvals, CI results, merges and releases show up here as they happen.</p></div>`}
-      <footer class="drawer__foot">${state.settings.notifications ? "" : "Desktop notifications are off."} <a class="link" href="https://github.com/notifications">Open on GitHub</a><button class="btn btn--ghost btn--sm" data-action="settings" data-section="notifications">Notification settings</button></footer>`,
+      <footer class="drawer__foot">${state.settings.notifications ? "" : "Desktop notifications are off."} <a class="link" href="https://${hosts()[0] || "github.com"}/notifications">Open on GitHub</a><button class="btn btn--ghost btn--sm" data-action="settings" data-section="notifications">Notification settings</button></footer>`,
     $("#activity")
   );
 }
